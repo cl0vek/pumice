@@ -1,0 +1,13 @@
+name:pumice
+version:0.1.0
+description:Random numbers, sampling and identifiers: xoshiro256** and PCG32, unbiased ranges, normal, exponential and weighted draws, shuffle, UUID v4 and v7, random tokens.
+license:MIT OR Apache-2.0
+category:utilities
+keyword:random
+keyword:rng
+keyword:prng
+keyword:uuid
+keyword:shuffle
+keyword:sampling
+keyword:xoshiro
+keyword:token

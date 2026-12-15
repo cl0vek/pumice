@@ -1,0 +1,1333 @@
+// Pumice — random numbers, sampling and unique identifiers for Cave.
+//
+// Six small families:
+//
+//   - Generators: `Rng` is xoshiro256** (Blackman and Vigna), seeded from an
+//     `i64` through SplitMix64, from 32 bytes, or from the operating system.
+//     `Pcg32` is PCG-XSH-RR 64/32 (O'Neill) for when 16 bytes of state matter.
+//   - Values: `next_u64`, `next_u32`, `next_i64_below`, `range`, `next_f64`,
+//     `next_bool`, `chance`, `fill_bytes`.
+//   - Distributions: `normal`, `exponential`, `weighted_index`, and
+//     `AliasTable` for repeated weighted draws. `ln` is here because Cave's
+//     `std` has `sqrt` but no logarithm.
+//   - Sequences: `shuffle`, `choose_index`, `sample_indices`, `Reservoir`.
+//   - Identifiers: `Uuid` (RFC 9562 versions 4 and 7), formatting, parsing.
+//   - Tokens: `token_hex`, `token_base62`, `random_id`.
+//
+// WHICH FUNCTIONS ARE SAFE FOR SECRETS
+//
+// Only the functions that read the operating system's entropy source
+// (`crypto::random_bytes`) on every call:
+//
+//     uuid_v4   uuid_v7   token_hex   token_base62   random_id
+//
+// Everything that takes an `Rng` or a `Pcg32` is NOT suitable for secrets,
+// keys, session tokens or anything an attacker must not predict. That
+// includes an `Rng` made by `rng_from_entropy`: its seed is unpredictable,
+// but xoshiro256** is not a cryptographic generator, and its state can be
+// recovered from a few outputs.
+//
+// Rules that hold for every function here:
+//   - No argument makes a function trap. A bad argument is an `Err`, a
+//     `None`, or a documented result.
+//   - A function that takes an `Rng` is deterministic: the same state and
+//     arguments give the same results on every machine. The sequences are
+//     part of the API and are pinned by the tests.
+//   - Bounded integers have no modulo bias (Lemire's multiply-and-reject
+//     method on the full 128-bit product).
+//
+// Cave has no unsigned 32 or 64-bit integer type. This module represents
+//   - an unsigned 64-bit value as the `i64` with the same 64 bits (so values
+//     from 2^63 up read as negative numbers),
+//   - an unsigned 32-bit value as an `i64` in 0..4294967295.
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Why a function could not produce a value.
+///   - `EmptyRange`: a bound that leaves nothing to choose from (`n <= 0`,
+///     or `lo > hi`);
+///   - `InvalidLength`: a negative length or count, a length too large to
+///     represent, or a seed that is not exactly 32 bytes;
+///   - `InvalidWeights`: no weights, a negative, NaN or infinite weight, a
+///     total of zero, or a total that overflows;
+///   - `InvalidParameter`: a distribution parameter out of its domain (a
+///     negative or non-finite standard deviation, a rate that is not
+///     positive and finite, a non-finite mean);
+///   - `InvalidAlphabet`: an alphabet that is empty, longer than 256 bytes,
+///     or contains a byte twice;
+///   - `InvalidTimestamp`: a Unix millisecond timestamp outside 0..2^48-1,
+///     or a UUIDv7 field out of range;
+///   - `Entropy(code)`: the operating system's entropy source failed; `code`
+///     is the OS error number.
+pub enum RandError {
+    EmptyRange,
+    InvalidLength,
+    InvalidWeights,
+    InvalidParameter,
+    InvalidAlphabet,
+    InvalidTimestamp,
+    Entropy(i32),
+}
+
+/// A xoshiro256** generator: 32 bytes of state, period 2^256 - 1. Copyable, so `let saved = rng` takes a snapshot that replays the same sequence.
+/// Make one with `rng_from_seed`, `rng_from_bytes` or `rng_from_entropy`.
+/// The fields are the reference implementation's `s[0]`..`s[3]`, and a
+/// literal `Rng { s0: .., .. }` is allowed. The all-zero state is the one
+/// state xoshiro cannot use (it would return 0 for ever): a generator found
+/// in it is put in the state of `rng_from_seed(0)` before its next step.
+/// Not for secrets.
+pub struct Rng {
+    s0: i64,
+    s1: i64,
+    s2: i64,
+    s3: i64,
+}
+
+/// A PCG32 generator (PCG-XSH-RR 64/32): 16 bytes of state, 32-bit output, period 2^64 per stream. Copyable. Make one with `pcg32_new`. Not for secrets.
+/// `state` and `inc` are the reference implementation's fields. `inc` is
+/// odd in every generator `pcg32_new` makes; in a hand-made one its lowest
+/// bit is read as 1.
+pub struct Pcg32 {
+    state: i64,
+    inc: i64,
+}
+
+/// A table for drawing an index in proportion to fixed weights in constant time (Walker's alias method, built with Vose's algorithm).
+/// Build it with `alias_new`; draw with `alias_sample`.
+pub struct AliasTable {
+    prob: [f64],
+    alias: [i32],
+}
+
+/// A uniform random sample of at most `capacity` items from a stream of unknown length (reservoir sampling, Algorithm R).
+/// `items` holds the sample so far, `seen` counts the items offered. Make
+/// one with `reservoir_new` and feed it with `reservoir_add`.
+pub struct Reservoir<T> {
+    items: [T],
+    capacity: i32,
+    seen: i64,
+}
+
+/// A 128-bit universally unique identifier (RFC 9562). `hi` holds bytes 0..7 and `lo` bytes 8..15, most significant byte first. Copyable.
+pub struct Uuid {
+    hi: i64,
+    lo: i64,
+}
+
+/// The variant field of a UUID (RFC 9562 section 4.1), read from the top bits of byte 8.
+///   - `Ncs`: `0xxx`, reserved for NCS backward compatibility (the nil UUID
+///     reads as this);
+///   - `Rfc`: `10xx`, the layout of RFC 9562 (every UUID made here);
+///   - `Microsoft`: `110x`, reserved for Microsoft backward compatibility;
+///   - `Future`: `111x`, reserved (the max UUID reads as this).
+pub enum UuidVariant {
+    Ncs,
+    Rfc,
+    Microsoft,
+    Future,
+}
+
+/// Why `uuid_parse` rejected its input.
+///   - `InvalidLength(n)`: the text is `n` bytes long, which is neither 32
+///     nor 36;
+///   - `InvalidByte(at)`: the byte at offset `at` is not a hex digit where
+///     one is required, or not a `-` at offset 8, 13, 18 or 23 of the
+///     36-byte form.
+pub enum UuidError {
+    InvalidLength(i32),
+    InvalidByte(i32),
+}
+
+/// State for making UUIDv7 values that sort in the order they were made, also within one millisecond.
+/// `last_ms` is the timestamp of the last UUID made (-1 before the first)
+/// and `counter` its 12-bit counter. Make one with `uuid7_gen_new` and keep
+/// it for the life of the program.
+pub struct Uuid7Gen {
+    last_ms: i64,
+    counter: i32,
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit unsigned arithmetic on i64 bit patterns
+// ---------------------------------------------------------------------------
+
+fn min_i64() -> i64 {
+    return -9223372036854775807 - 1
+}
+
+fn mask32() -> i64 {
+    return 4294967295
+}
+
+// Logical (zero-filling) right shift. `>>` on an i64 is arithmetic, so the
+// copies of the sign bit are masked off. `n` must be in 0..63.
+fn lsr(x: i64, n: i64) -> i64 {
+    if n == 0 {
+        return x
+    }
+    let one: i64 = 1
+    return (x >> n) & ((one << (64 - n)) - 1)
+}
+
+// Rotate left. `k` must be in 1..63.
+fn rotl(x: i64, k: i64) -> i64 {
+    return (x << k) | lsr(x, 64 - k)
+}
+
+// `a < b`, reading both as unsigned 64-bit values.
+fn ult(a: i64, b: i64) -> bool {
+    return (a ^ min_i64()) < (b ^ min_i64())
+}
+
+// The high 64 bits of the 128-bit product of `a` and `b`, both read as
+// unsigned. Built from 32-bit halves: each partial product of two halves is
+// below 2^64, so its wrapped i64 holds exactly the right 64 bits.
+fn mul_hi(a: i64, b: i64) -> i64 {
+    let m = mask32()
+    let a_lo = a & m
+    let a_hi = lsr(a, 32)
+    let b_lo = b & m
+    let b_hi = lsr(b, 32)
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    // At most 3 * (2^32 - 1): no overflow.
+    let mid = lsr(p0, 32) + (p1 & m) + (p2 & m)
+    return p3 + lsr(p1, 32) + lsr(p2, 32) + lsr(mid, 32)
+}
+
+// 2^64 mod s, with `s` read as unsigned and not zero: the number of values
+// of the low product word that Lemire's method must reject.
+fn reject_below(s: i64) -> i64 {
+    if s < 0 {
+        // s >= 2^63, so 2^64 - s <= s, with equality only at 2^63.
+        if s == min_i64() {
+            return 0
+        }
+        return 0 - s
+    }
+    // r = 2^63 mod s, then double it mod s without overflowing.
+    let r = ((9223372036854775807 % s) + 1) % s
+    if r >= s - r {
+        return r - (s - r)
+    }
+    return r + r
+}
+
+// A uniform value in 0..s-1, with `s` read as unsigned and not zero.
+// Lemire, "Fast Random Integer Generation in an Interval" (2019): take the
+// high word of the 128-bit product x * s, and reject the few x whose low
+// word falls below 2^64 mod s. The expected number of draws is below 2 for
+// every s, and very close to 1 for small s.
+fn bounded(rng: &mut Rng, s: i64) -> i64 {
+    var x = next_u64(rng)
+    var low = x * s
+    if ult(low, s) {
+        let t = reject_below(s)
+        while ult(low, t) {
+            x = next_u64(rng)
+            low = x * s
+        }
+    }
+    return mul_hi(x, s)
+}
+
+fn is_finite(x: f64) -> bool {
+    return x - x == 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Rng: xoshiro256**
+// ---------------------------------------------------------------------------
+
+// One SplitMix64 step (Vigna's splitmix64.c). The constants are
+// 0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9 and 0x94D049BB133111EB.
+fn splitmix_next(x: &mut i64) -> i64 {
+    *x = *x + -7046029254386353131
+    var z = *x
+    z = (z ^ lsr(z, 30)) * -4658895280553007687
+    z = (z ^ lsr(z, 27)) * -7723592293110705685
+    return z ^ lsr(z, 31)
+}
+
+/// An `Rng` seeded from one integer: the four state words are the first four outputs of SplitMix64 started at `seed`, as the xoshiro authors recommend.
+/// Every seed, 0 included, gives a valid generator, and nearby seeds give
+/// unrelated sequences. The same seed always gives the same sequence. Not
+/// for secrets.
+pub fn rng_from_seed(seed: i64) -> Rng {
+    var x = seed
+    let a = splitmix_next(&mut x)
+    let b = splitmix_next(&mut x)
+    let c = splitmix_next(&mut x)
+    let d = splitmix_next(&mut x)
+    return Rng { s0: a, s1: b, s2: c, s3: d }
+}
+
+fn le_u64(b: &[u8], at: i32) -> i64 {
+    var x: i64 = 0
+    for i in 0..8 {
+        x = (x << 8) | (b[at + 7 - i] as i64)
+    }
+    return x
+}
+
+/// An `Rng` whose state is exactly the 32 bytes of `seed`: four 64-bit words, each least significant byte first.
+/// Returns `Err(InvalidLength)` unless `seed` is 32 bytes long. An all-zero
+/// seed is not a valid xoshiro state; it gives `rng_from_seed(0)` instead.
+/// Not for secrets.
+pub fn rng_from_bytes(seed: &[u8]) -> Result<Rng, RandError> {
+    if len(seed) != 32 {
+        return Result::Err(RandError::InvalidLength)
+    }
+    let r = Rng { s0: le_u64(seed, 0), s1: le_u64(seed, 8), s2: le_u64(seed, 16), s3: le_u64(seed, 24) }
+    if r.s0 == 0 && r.s1 == 0 && r.s2 == 0 && r.s3 == 0 {
+        return Result::Ok(rng_from_seed(0))
+    }
+    return Result::Ok(r)
+}
+
+/// An `Rng` seeded with 32 bytes from the operating system, so each run gives a different sequence.
+/// Returns `Err(Entropy(code))` if the OS source fails. The result is still
+/// NOT for secrets: xoshiro256** is predictable from its output.
+pub fn rng_from_entropy() -> Result<Rng, RandError> {
+    var seed: bytes = seq_new()
+    let ok = entropy_append(32, &mut seed)?
+    return rng_from_bytes(&seed)
+}
+
+// The all-zero state is a fixed point of the generator. See `Rng`.
+fn leave_zero_state(rng: &mut Rng) {
+    if (rng.s0 | rng.s1 | rng.s2 | rng.s3) == 0 {
+        let fresh = rng_from_seed(0)
+        rng.s0 = fresh.s0
+        rng.s1 = fresh.s1
+        rng.s2 = fresh.s2
+        rng.s3 = fresh.s3
+    }
+}
+
+/// The next 64 random bits, as the `i64` with those bits (so half of all results are negative). This is the reference `next()` of xoshiro256**.
+pub fn next_u64(rng: &mut Rng) -> i64 {
+    leave_zero_state(rng)
+    let result = rotl(rng.s1 * 5, 7) * 9
+    let t = rng.s1 << 17
+    rng.s2 = rng.s2 ^ rng.s0
+    rng.s3 = rng.s3 ^ rng.s1
+    rng.s1 = rng.s1 ^ rng.s2
+    rng.s0 = rng.s0 ^ rng.s3
+    rng.s2 = rng.s2 ^ t
+    rng.s3 = rotl(rng.s3, 45)
+    return result
+}
+
+/// The next 32 random bits, as an `i64` in 0..4294967295: the high half of one `next_u64`.
+pub fn next_u32(rng: &mut Rng) -> i64 {
+    return lsr(next_u64(rng), 32)
+}
+
+// Replace the state by the XOR of the states reached at the set bits of the
+// jump polynomial, as the reference `jump()` does.
+fn jump_with(rng: &mut Rng, j0: i64, j1: i64, j2: i64, j3: i64) {
+    leave_zero_state(rng)
+    var a0: i64 = 0
+    var a1: i64 = 0
+    var a2: i64 = 0
+    var a3: i64 = 0
+    let one: i64 = 1
+    for w in 0..4 {
+        var word = j0
+        if w == 1 {
+            word = j1
+        } else if w == 2 {
+            word = j2
+        } else if w == 3 {
+            word = j3
+        }
+        for b in 0..64 {
+            if word & (one << (b as i64)) != 0 {
+                a0 = a0 ^ rng.s0
+                a1 = a1 ^ rng.s1
+                a2 = a2 ^ rng.s2
+                a3 = a3 ^ rng.s3
+            }
+            next_u64(rng)
+        }
+    }
+    rng.s0 = a0
+    rng.s1 = a1
+    rng.s2 = a2
+    rng.s3 = a3
+}
+
+/// Advance `rng` by 2^128 steps, as 2^128 calls of `next_u64` would. This is the reference `jump()`; it costs 256 steps.
+/// Calling it repeatedly gives up to 2^128 starting points whose sequences
+/// do not overlap for 2^128 outputs: one for each independent stream.
+pub fn jump(rng: &mut Rng) {
+    // 0x180EC6D33CFD0ABA, 0xD5A61266F0C9392C, 0xA9582618E03FC9AA, 0x39ABDC4529B1661C
+    jump_with(rng, 1733541517147835066, -3051731464161248980, -6244198995065845334, 4155657270789760540)
+}
+
+/// Advance `rng` by 2^192 steps. This is the reference `long_jump()`; it costs 256 steps.
+/// It gives up to 2^64 starting points 2^192 steps apart, from each of
+/// which `jump` can make 2^64 streams.
+pub fn long_jump(rng: &mut Rng) {
+    // 0x76E15D3EFEFDCBBF, 0xC5004E441C522FB3, 0x77710069854EE241, 0x39109BB02ACBE635
+    jump_with(rng, 8566230491382795199, -4251311993797857357, 8606660816089834049, 4111957640723818037)
+}
+
+/// A generator for an independent stream: returns a copy of `rng` as it is now, then moves `rng` itself 2^128 steps ahead with `jump`.
+/// The returned generator and `rng` do not overlap until one of them has
+/// produced 2^128 outputs.
+pub fn fork(rng: &mut Rng) -> Rng {
+    leave_zero_state(rng)
+    let child = Rng { s0: rng.s0, s1: rng.s1, s2: rng.s2, s3: rng.s3 }
+    jump(rng)
+    return child
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+/// A uniform integer in `0..n-1`, without modulo bias. Returns `Err(EmptyRange)` when `n <= 0`.
+/// Uses one `next_u64` almost always; the chance of needing another is
+/// `n / 2^64` per draw at worst.
+pub fn next_i64_below(rng: &mut Rng, n: i64) -> Result<i64, RandError> {
+    if n <= 0 {
+        return Result::Err(RandError::EmptyRange)
+    }
+    return Result::Ok(bounded(rng, n))
+}
+
+/// A uniform integer in `lo..hi`, BOTH ends included, without modulo bias. Returns `Err(EmptyRange)` when `lo > hi`.
+/// The range is inclusive so that every span can be written, up to the
+/// whole of `i64` (`range(&mut rng, MIN, MAX)`). `range(&mut rng, 1, 6)` is
+/// a die; `range(&mut rng, x, x)` is always `x`.
+pub fn range(rng: &mut Rng, lo: i64, hi: i64) -> Result<i64, RandError> {
+    if lo > hi {
+        return Result::Err(RandError::EmptyRange)
+    }
+    // The number of values, as an unsigned 64-bit count; 2^64 wraps to 0.
+    let span = hi - lo + 1
+    if span == 0 {
+        return Result::Ok(next_u64(rng))
+    }
+    return Result::Ok(lo + bounded(rng, span))
+}
+
+/// A uniform `f64` in [0, 1): 53 random bits times 2^-53, so every result is a multiple of 2^-53 and 1.0 is never returned.
+pub fn next_f64(rng: &mut Rng) -> f64 {
+    // 1.1102230246251565e-16 is 2^-53 exactly.
+    return (lsr(next_u64(rng), 11) as f64) * 1.1102230246251565e-16
+}
+
+/// `true` or `false` with equal probability: the top bit of one `next_u64`.
+pub fn next_bool(rng: &mut Rng) -> bool {
+    return next_u64(rng) < 0
+}
+
+/// `true` with probability `p`. `p <= 0.0` and NaN always give `false`; `p >= 1.0` always gives `true`.
+/// The probability is exact to within 2^-53. One `next_u64` is used whatever
+/// `p` is.
+pub fn chance(rng: &mut Rng, p: f64) -> bool {
+    return next_f64(rng) < p
+}
+
+/// Append `n` random bytes to `out`; nothing when `n <= 0`.
+/// Each `next_u64` gives eight bytes, least significant first; a final
+/// partial group uses the low bytes and discards the rest. Not for secrets:
+/// use `crypto::random_bytes` for those.
+pub fn fill_bytes(rng: &mut Rng, n: i32, out: &mut bytes) {
+    var left = n
+    while left > 0 {
+        var x = next_u64(rng)
+        var take = 8
+        if left < 8 {
+            take = left
+        }
+        for i in 0..take {
+            push(out, (x & 255) as u8)
+            x = lsr(x, 8)
+        }
+        left = left - take
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pcg32
+// ---------------------------------------------------------------------------
+
+fn pcg32_step(g: &mut Pcg32) {
+    g.state = g.state * 6364136223846793005 + (g.inc | 1)
+}
+
+/// A PCG32 generator, seeded as the reference `pcg32_srandom_r(initstate, initseq)`: `initstate` picks the starting point and `initseq` the stream.
+/// Both are read as unsigned 64-bit values; any values are valid. Two
+/// generators whose `initseq` differ (in the low 63 bits) produce different
+/// streams.
+pub fn pcg32_new(initstate: i64, initseq: i64) -> Pcg32 {
+    var g = Pcg32 { state: 0, inc: (initseq << 1) | 1 }
+    pcg32_step(&mut g)
+    g.state = g.state + initstate
+    pcg32_step(&mut g)
+    return g
+}
+
+/// The next 32 random bits of a `Pcg32`, as an `i64` in 0..4294967295. This is the reference `pcg32_random_r`.
+pub fn pcg32_next_u32(g: &mut Pcg32) -> i64 {
+    let old = g.state
+    pcg32_step(g)
+    let xs = lsr(lsr(old, 18) ^ old, 27) & mask32()
+    let rot = lsr(old, 59)
+    return (xs >> rot) | ((xs << ((32 - rot) & 31)) & mask32())
+}
+
+/// A uniform integer in `0..bound-1` from a `Pcg32`, without modulo bias. This is the reference `pcg32_boundedrand_r`.
+/// `bound` must be in 1..4294967296; anything else is `Err(EmptyRange)`.
+pub fn pcg32_below(g: &mut Pcg32, bound: i64) -> Result<i64, RandError> {
+    if bound <= 0 || bound > 4294967296 {
+        return Result::Err(RandError::EmptyRange)
+    }
+    let threshold = (4294967296 - bound) % bound
+    var r = pcg32_next_u32(g)
+    while r < threshold {
+        r = pcg32_next_u32(g)
+    }
+    return Result::Ok(r % bound)
+}
+
+// ---------------------------------------------------------------------------
+// Distributions
+// ---------------------------------------------------------------------------
+
+/// The natural logarithm of `x`. Cave's `std` has none, so this one is computed here, to within 3 units in the last place.
+/// (Measured against the C library's `log` on 250000 values over the whole
+/// `f64` range, subnormals included, and densely around 1: the same result
+/// for 86% of them, never more than 2 units in the last place apart.
+/// `ln(1.0)` is exactly 0.) `ln(0.0)` is `-inf`, `ln` of a negative number
+/// or NaN is NaN, and `ln(inf)` is `inf`. At most about 70 loop steps.
+///
+/// Method: scale `x` by powers of two (exactly) into [0.7071, 1.4142), then
+/// `ln(m) = 2 atanh(s)` with `s = (m - 1) / (m + 1)`, by the odd series up
+/// to `s^25`, and add `k ln(2)` with `ln(2)` split in two parts.
+pub fn ln(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x < 0.0 {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return -1.0 / 0.0
+    }
+    if !is_finite(x) {
+        return x
+    }
+    var m = x
+    var k = 0
+    if m < 2.2250738585072014e-308 {
+        // Subnormal: multiply by 2^54 first.
+        m = m * 18014398509481984.0
+        k = -54
+    }
+    while m >= 4294967296.0 {
+        m = m * 2.3283064365386963e-10
+        k = k + 32
+    }
+    while m < 2.3283064365386963e-10 {
+        m = m * 4294967296.0
+        k = k - 32
+    }
+    while m >= 1.4142135623730951 {
+        m = m * 0.5
+        k = k + 1
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0
+        k = k - 1
+    }
+    let s = (m - 1.0) / (m + 1.0)
+    let z = s * s
+    // 1 + z/3 + z^2/5 + ... + z^12/25, by Horner's rule. z < 0.0295, so the
+    // first omitted term is below 3e-20.
+    var p = 0.04
+    p = p * z + 0.043478260869565216
+    p = p * z + 0.047619047619047616
+    p = p * z + 0.05263157894736842
+    p = p * z + 0.058823529411764705
+    p = p * z + 0.06666666666666667
+    p = p * z + 0.07692307692307693
+    p = p * z + 0.09090909090909091
+    p = p * z + 0.1111111111111111
+    p = p * z + 0.14285714285714285
+    p = p * z + 0.2
+    p = p * z + 0.3333333333333333
+    // 2 s (1 + z p), added as 2s + 2s z p to keep the small part separate.
+    let kf = k as f64
+    let hi = kf * 0.6931471803691238
+    let lo = kf * 1.9082149292705877e-10
+    return hi + (2.0 * s + (2.0 * s * z * p + lo))
+}
+
+/// A sample from the standard normal distribution (mean 0, standard deviation 1), by Marsaglia's polar method.
+/// Uses 2 `next_u64` per attempt and 1.27 attempts on average; the second
+/// value the method could produce is discarded, so the generator state is
+/// all the state there is.
+pub fn standard_normal(rng: &mut Rng) -> f64 {
+    while true {
+        let u = 2.0 * next_f64(rng) - 1.0
+        let v = 2.0 * next_f64(rng) - 1.0
+        let s = u * u + v * v
+        if s < 1.0 && s > 0.0 {
+            return u * std::sqrt(-2.0 * ln(s) / s)
+        }
+    }
+    return 0.0
+}
+
+/// A sample from the normal distribution with the given mean and standard deviation: `mean + sd * standard_normal(rng)`.
+/// Returns `Err(InvalidParameter)` when `sd` is negative, NaN or infinite,
+/// or `mean` is NaN or infinite. `sd == 0.0` always gives `mean`.
+pub fn normal(rng: &mut Rng, mean: f64, sd: f64) -> Result<f64, RandError> {
+    if !is_finite(mean) || !is_finite(sd) || sd < 0.0 {
+        return Result::Err(RandError::InvalidParameter)
+    }
+    return Result::Ok(mean + sd * standard_normal(rng))
+}
+
+/// A sample from the exponential distribution with rate 1 (mean 1): `-ln(1 - u)` for a uniform `u`. Never negative, never infinite.
+pub fn standard_exponential(rng: &mut Rng) -> f64 {
+    return 0.0 - ln(1.0 - next_f64(rng))
+}
+
+/// A sample from the exponential distribution with the given rate (mean `1 / rate`): the waiting time between events that happen `rate` times per unit.
+/// Returns `Err(InvalidParameter)` unless `rate` is positive and finite.
+pub fn exponential(rng: &mut Rng, rate: f64) -> Result<f64, RandError> {
+    if !is_finite(rate) || rate <= 0.0 {
+        return Result::Err(RandError::InvalidParameter)
+    }
+    return Result::Ok(standard_exponential(rng) / rate)
+}
+
+// The sum of the weights, or InvalidWeights (see `RandError`).
+fn weight_total(weights: &[f64]) -> Result<f64, RandError> {
+    var total = 0.0
+    for w in weights {
+        if !is_finite(w) || w < 0.0 {
+            return Result::Err(RandError::InvalidWeights)
+        }
+        total = total + w
+    }
+    if !is_finite(total) || total <= 0.0 {
+        return Result::Err(RandError::InvalidWeights)
+    }
+    return Result::Ok(total)
+}
+
+/// An index into `weights`, chosen with probability `weights[i] / total`. An index whose weight is 0 is never returned.
+/// Returns `Err(InvalidWeights)` when `weights` is empty, a weight is
+/// negative, NaN or infinite, every weight is 0, or the total overflows to
+/// infinity. Linear time in `len(weights)` per draw; for many draws from
+/// the same weights build an `AliasTable`.
+pub fn weighted_index(rng: &mut Rng, weights: &[f64]) -> Result<i32, RandError> {
+    let total = weight_total(weights)?
+    var x = next_f64(rng) * total
+    var last = 0
+    for i in 0..len(weights) {
+        let w = weights[i]
+        if w > 0.0 {
+            if x < w {
+                return Result::Ok(i)
+            }
+            x = x - w
+            last = i
+        }
+    }
+    // Reached only when rounding left x a hair above the last partial sum.
+    return Result::Ok(last)
+}
+
+/// `weighted_index` for integer weights, exact: index `i` is returned with probability exactly `weights[i] / total`.
+/// Returns `Err(InvalidWeights)` when `weights` is empty, a weight is
+/// negative, every weight is 0, or the total exceeds the largest `i64`.
+/// Linear time in `len(weights)` per draw.
+pub fn weighted_index_i64(rng: &mut Rng, weights: &[i64]) -> Result<i32, RandError> {
+    var total: i64 = 0
+    for w in weights {
+        if w < 0 || w > 9223372036854775807 - total {
+            return Result::Err(RandError::InvalidWeights)
+        }
+        total = total + w
+    }
+    if total == 0 {
+        return Result::Err(RandError::InvalidWeights)
+    }
+    var x = bounded(rng, total)
+    var last = 0
+    for i in 0..len(weights) {
+        let w = weights[i]
+        if w > 0 {
+            if x < w {
+                return Result::Ok(i)
+            }
+            x = x - w
+            last = i
+        }
+    }
+    return Result::Ok(last)
+}
+
+fn pop_or(stack: &mut [i32], fallback: i32) -> i32 {
+    match pop(stack) {
+        Some(v) => { return v }
+        None => { return fallback }
+    }
+}
+
+/// Build an alias table for `weights`, so that `alias_sample` returns index `i` with probability `weights[i] / total`.
+/// The weights are checked as `weighted_index` checks them, with the same
+/// `Err(InvalidWeights)`. Linear time and two sequences of `len(weights)`
+/// elements.
+pub fn alias_new(weights: &[f64]) -> Result<AliasTable, RandError> {
+    let total = weight_total(weights)?
+    let n = len(weights)
+    let scale = (n as f64) / total
+    var scaled: [f64] = seq_new()
+    var prob: [f64] = seq_new()
+    var alias: [i32] = seq_new()
+    var small: [i32] = seq_new()
+    var large: [i32] = seq_new()
+    for i in 0..n {
+        let p = weights[i] * scale
+        push(scaled, p)
+        push(prob, 1.0)
+        push(alias, i)
+        if p < 1.0 {
+            push(small, i)
+        } else {
+            push(large, i)
+        }
+    }
+    while len(small) > 0 && len(large) > 0 {
+        let s = pop_or(&mut small, 0)
+        let g = pop_or(&mut large, 0)
+        prob[s] = scaled[s]
+        alias[s] = g
+        scaled[g] = (scaled[g] + scaled[s]) - 1.0
+        if scaled[g] < 1.0 {
+            push(small, g)
+        } else {
+            push(large, g)
+        }
+    }
+    // Whatever is left on either stack is 1.0 up to rounding, and keeps the
+    // initial probability 1.0 of returning itself.
+    return Result::Ok(AliasTable { prob: prob, alias: alias })
+}
+
+/// Draw an index from an alias table in constant time: one bounded integer and one `f64`.
+/// Returns `None` only for a table that `alias_new` did not build: an empty
+/// one, or one whose two sequences disagree.
+pub fn alias_sample(rng: &mut Rng, table: &AliasTable) -> Option<i32> {
+    let n = len(table.prob)
+    if n == 0 || len(table.alias) != n {
+        return Option::None
+    }
+    let i = bounded(rng, n as i64) as i32
+    if next_f64(rng) < table.prob[i] {
+        return Option::Some(i)
+    }
+    let a = table.alias[i]
+    if a < 0 || a >= n {
+        return Option::None
+    }
+    return Option::Some(a)
+}
+
+// ---------------------------------------------------------------------------
+// Sequences
+// ---------------------------------------------------------------------------
+
+/// Shuffle `items` in place so that every ordering is equally likely (Fisher-Yates). Works for any element type; nothing is copied, elements are exchanged with `swap`.
+/// Linear time, `len(items) - 1` bounded draws. An empty or one-element
+/// sequence is left alone and uses no random numbers.
+pub fn shuffle<T>(rng: &mut Rng, items: &mut [T]) {
+    var i = len(items) - 1
+    while i > 0 {
+        let j = bounded(rng, (i as i64) + 1) as i32
+        swap(items, i, j)
+        i = i - 1
+    }
+}
+
+/// A uniform index into a sequence of `count` elements: `Some(i)` with `0 <= i < count`, or `None` when `count <= 0`.
+/// Use it to pick an element of any sequence: `choose_index(&mut rng, len(xs))`.
+pub fn choose_index(rng: &mut Rng, count: i32) -> Option<i32> {
+    if count <= 0 {
+        return Option::None
+    }
+    return Option::Some(bounded(rng, count as i64) as i32)
+}
+
+// Position of `v` in an open-addressing table of `v + 1` values (0 is an
+// empty slot), or of the empty slot where it belongs.
+fn set_slot(table: &[i32], bits: i64, v: i32) -> i32 {
+    let mask = len(table) - 1
+    // Fibonacci hashing: the top `bits` bits of v * 2^32 / phi, mod 2^32.
+    var at = ((((v as i64) * 2654435769) & mask32()) >> (32 - bits)) as i32
+    while table[at] != 0 && table[at] != v + 1 {
+        at = (at + 1) & mask
+    }
+    return at
+}
+
+/// `k` distinct indices out of `0..n-1`, chosen without replacement. Every set of `k` indices is equally likely, and so is every order of them: the result is a uniformly random ordered sample.
+/// `k` larger than `n` is treated as `n` (the result is then a random
+/// permutation of all the indices). The result is empty when `n <= 0` or
+/// `k <= 0`.
+///
+/// When `k` is more than a quarter of `n` this shuffles the first `k`
+/// places of `0..n-1` (time and memory proportional to `n`); otherwise it
+/// uses Floyd's algorithm with a hash set and shuffles the result (time and
+/// memory proportional to `k`, whatever `n` is).
+pub fn sample_indices(rng: &mut Rng, n: i32, k: i32) -> [i32] {
+    var out: [i32] = seq_new()
+    if n <= 0 || k <= 0 {
+        return out
+    }
+    var count = k
+    if count > n {
+        count = n
+    }
+    if count > n / 4 {
+        var all = std::index_order(n)
+        for i in 0..count {
+            let j = i + (bounded(rng, (n - i) as i64) as i32)
+            swap(all, i, j)
+            push(out, all[i])
+        }
+        return out
+    }
+    // Floyd: for j = n-k .. n-1, pick t in 0..j; take t, or j if t is taken.
+    // count <= n / 4 < 2^29, so a table of at least 2 * count slots fits.
+    var bits: i64 = 1
+    var size = 2
+    while size < 2 * count {
+        size = size * 2
+        bits = bits + 1
+    }
+    var table: [i32] = seq_new()
+    for i in 0..size {
+        push(table, 0)
+    }
+    for j in (n - count)..n {
+        let t = bounded(rng, (j as i64) + 1) as i32
+        var pick = t
+        var at = set_slot(&table, bits, t)
+        if table[at] != 0 {
+            pick = j
+            at = set_slot(&table, bits, j)
+        }
+        table[at] = pick + 1
+        push(out, pick)
+    }
+    shuffle(rng, &mut out)
+    return out
+}
+
+/// Where the next item of a stream goes in a reservoir of `capacity` slots, when `seen` items came before it: a slot number in `0..capacity-1`, or -1 to pass the item over.
+/// This is one step of Algorithm R. The first `capacity` items get slots
+/// 0, 1, 2, ... in order (append them); item number `seen` after that
+/// replaces a uniformly chosen slot with probability
+/// `capacity / (seen + 1)`. After any number of items, every item seen so
+/// far is in the reservoir with equal probability. Returns -1 when
+/// `capacity <= 0`, `seen < 0`, or `seen` is the largest `i64`. Use it
+/// directly when the items are not kept in a `Reservoir`.
+pub fn reservoir_slot(rng: &mut Rng, capacity: i32, seen: i64) -> i32 {
+    if capacity <= 0 || seen < 0 || seen == 9223372036854775807 {
+        return -1
+    }
+    if seen < (capacity as i64) {
+        return seen as i32
+    }
+    let j = bounded(rng, seen + 1)
+    if j < (capacity as i64) {
+        return j as i32
+    }
+    return -1
+}
+
+/// An empty reservoir that will keep a uniform sample of at most `capacity` items. A `capacity` of 0 or less keeps nothing.
+/// The element type comes from the binding:
+/// `var r: Reservoir<i64> = pumice::reservoir_new(10)`.
+pub fn reservoir_new<T>(capacity: i32) -> Reservoir<T> {
+    var cap = capacity
+    if cap < 0 {
+        cap = 0
+    }
+    return Reservoir { items: seq_new(), capacity: cap, seen: 0 }
+}
+
+/// Offer one item of a stream to a reservoir. Returns `true` if the item was kept (for now), `false` if it was passed over and dropped.
+/// After `n` calls `r.items` holds `min(n, capacity)` items, and each of
+/// the `n` items offered is among them with the same probability. The order
+/// of `r.items` is not random: shuffle it if that matters. Constant time,
+/// at most one bounded draw.
+pub fn reservoir_add<T>(rng: &mut Rng, r: &mut Reservoir<T>, item: T) -> bool {
+    let slot = reservoir_slot(rng, r.capacity, r.seen)
+    if r.seen < 9223372036854775807 {
+        r.seen = r.seen + 1
+    }
+    if slot < 0 {
+        return false
+    }
+    if slot >= len(r.items) {
+        push(r.items, item)
+    } else {
+        r.items[slot] = item
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Operating-system entropy
+// ---------------------------------------------------------------------------
+
+// Append `n` bytes from the OS entropy source, in requests the source
+// accepts. On failure `out` may have grown by fewer than `n` bytes.
+fn entropy_append(n: i32, out: &mut bytes) -> Result<bool, RandError> {
+    var left = n
+    let most = crypto::max_random_bytes()
+    while left > 0 {
+        var ask = left
+        if ask > most {
+            ask = most
+        }
+        match crypto::random_bytes(ask) {
+            Ok(b) => {
+                if len(b) != ask {
+                    return Result::Err(RandError::Entropy(0))
+                }
+                std::append_bytes(out, &b)
+            }
+            Err(e) => {
+                match e {
+                    InvalidLength => { return Result::Err(RandError::InvalidLength) }
+                    Os(code) => { return Result::Err(RandError::Entropy(code)) }
+                }
+            }
+        }
+        left = left - ask
+    }
+    return Result::Ok(true)
+}
+
+fn be_u64(b: &[u8], at: i32) -> i64 {
+    var x: i64 = 0
+    for i in 0..8 {
+        x = (x << 8) | (b[at + i] as i64)
+    }
+    return x
+}
+
+// ---------------------------------------------------------------------------
+// UUIDs
+// ---------------------------------------------------------------------------
+
+fn uuid_max_ms() -> i64 {
+    return 281474976710655
+}
+
+// Set version 4 and the RFC variant on 128 random bits.
+fn as_v4(hi: i64, lo: i64) -> Uuid {
+    return Uuid { hi: (hi & ~61440) | 16384, lo: (lo & 4611686018427387903) | min_i64() }
+}
+
+/// A random (version 4) UUID from the operating system's entropy source: 122 random bits. Suitable where the identifier must be unguessable.
+/// Returns `Err(Entropy(code))` if the OS source fails.
+pub fn uuid_v4() -> Result<Uuid, RandError> {
+    var b: bytes = seq_new()
+    let ok = entropy_append(16, &mut b)?
+    return Result::Ok(as_v4(be_u64(&b, 0), be_u64(&b, 8)))
+}
+
+/// A version 4 UUID from two `next_u64` of an `Rng`: reproducible from the seed, for tests and simulations.
+/// NOT for security, and not for identifiers that must be unique across
+/// programs: two generators with the same seed produce the same UUIDs.
+pub fn uuid_v4_from_rng(rng: &mut Rng) -> Uuid {
+    let hi = next_u64(rng)
+    let lo = next_u64(rng)
+    return as_v4(hi, lo)
+}
+
+/// A version 7 UUID from its three fields (RFC 9562 section 5.7): a 48-bit Unix timestamp in milliseconds, 12 bits `rand_a` and 62 bits `rand_b`.
+/// Returns `Err(InvalidTimestamp)` unless `unix_ms` is in 0..2^48-1 and
+/// `rand_a` in 0..4095. Only the low 62 bits of `rand_b` are used. This is
+/// the layout only; `uuid_v7` chooses the fields.
+pub fn uuid_v7_from_parts(unix_ms: i64, rand_a: i32, rand_b: i64) -> Result<Uuid, RandError> {
+    if unix_ms < 0 || unix_ms > uuid_max_ms() || rand_a < 0 || rand_a > 4095 {
+        return Result::Err(RandError::InvalidTimestamp)
+    }
+    let hi = (unix_ms << 16) | 28672 | (rand_a as i64)
+    return Result::Ok(Uuid { hi: hi, lo: (rand_b & 4611686018427387903) | min_i64() })
+}
+
+/// A new UUIDv7 generator that has made no UUID yet.
+pub fn uuid7_gen_new() -> Uuid7Gen {
+    return Uuid7Gen { last_ms: -1, counter: 0 }
+}
+
+// Choose the timestamp and counter for the next UUID and build it. `fresh`
+// supplies the random counter start for a new millisecond.
+fn uuid7_step(gen: &mut Uuid7Gen, unix_ms: i64, fresh: i32, rand_b: i64) -> Result<Uuid, RandError> {
+    if unix_ms < 0 || unix_ms > uuid_max_ms() {
+        return Result::Err(RandError::InvalidTimestamp)
+    }
+    var ms = gen.last_ms
+    var counter = gen.counter + 1
+    if unix_ms > ms {
+        ms = unix_ms
+        counter = fresh & 2047
+    } else if counter > 4095 {
+        // The counter is used up for this millisecond: borrow the next one.
+        if ms == uuid_max_ms() {
+            return Result::Err(RandError::InvalidTimestamp)
+        }
+        ms = ms + 1
+        counter = fresh & 2047
+    }
+    // Build first: a hand-made generator with fields out of range fails
+    // here and is left as it was.
+    let u = uuid_v7_from_parts(ms, counter, rand_b)?
+    gen.last_ms = ms
+    gen.counter = counter
+    return Result::Ok(u)
+}
+
+/// A version 7 UUID for the time `unix_ms` (milliseconds since the Unix epoch, supplied by the caller: Cave has no wall clock), with random bits from the operating system.
+/// UUIDs from one generator strictly increase (by `uuid_cmp`, and as text),
+/// whatever timestamps are passed:
+///   - a later millisecond starts `rand_a` at a random value below 2048;
+///   - the same millisecond, or an earlier one (a clock that stepped back),
+///     keeps the generator's timestamp and adds 1 to `rand_a`, which so
+///     works as a counter (RFC 9562 section 6.2, method 1);
+///   - if that counter passes 4095, the generator's timestamp moves one
+///     millisecond ahead of the clock.
+/// `rand_b` is 62 fresh random bits every time, so the value stays hard to
+/// guess. Returns `Err(InvalidTimestamp)` when `unix_ms` is outside
+/// 0..2^48-1 (or the generator's timestamp would pass 2^48-1), and
+/// `Err(Entropy(code))` if the OS source fails; the generator is unchanged
+/// on an error.
+pub fn uuid_v7(gen: &mut Uuid7Gen, unix_ms: i64) -> Result<Uuid, RandError> {
+    if unix_ms < 0 || unix_ms > uuid_max_ms() {
+        return Result::Err(RandError::InvalidTimestamp)
+    }
+    var b: bytes = seq_new()
+    let ok = entropy_append(10, &mut b)?
+    let fresh = ((b[0] as i32) << 8) | (b[1] as i32)
+    var rand_b: i64 = 0
+    for i in 2..10 {
+        rand_b = (rand_b << 8) | (b[i] as i64)
+    }
+    return uuid7_step(gen, unix_ms, fresh, rand_b)
+}
+
+/// `uuid_v7` with the random bits taken from an `Rng` (two `next_u64` per call): reproducible, for tests and simulations. NOT for security.
+/// The ordering guarantee and the errors are those of `uuid_v7`, without
+/// the entropy error.
+pub fn uuid_v7_from_rng(gen: &mut Uuid7Gen, rng: &mut Rng, unix_ms: i64) -> Result<Uuid, RandError> {
+    if unix_ms < 0 || unix_ms > uuid_max_ms() {
+        return Result::Err(RandError::InvalidTimestamp)
+    }
+    let fresh = lsr(next_u64(rng), 52) as i32
+    let rand_b = next_u64(rng)
+    return uuid7_step(gen, unix_ms, fresh, rand_b)
+}
+
+/// The nil UUID, `00000000-0000-0000-0000-000000000000` (RFC 9562 section 5.9).
+pub fn uuid_nil() -> Uuid {
+    return Uuid { hi: 0, lo: 0 }
+}
+
+/// The max UUID, `ffffffff-ffff-ffff-ffff-ffffffffffff` (RFC 9562 section 5.10).
+pub fn uuid_max() -> Uuid {
+    return Uuid { hi: -1, lo: -1 }
+}
+
+/// Whether `u` is the nil UUID.
+pub fn uuid_is_nil(u: Uuid) -> bool {
+    return u.hi == 0 && u.lo == 0
+}
+
+/// Whether `u` is the max UUID.
+pub fn uuid_is_max(u: Uuid) -> bool {
+    return u.hi == -1 && u.lo == -1
+}
+
+/// The version field of `u`: the high four bits of byte 6, 0..15. It is 4 and 7 for the UUIDs made here, 0 for the nil UUID and 15 for the max UUID.
+/// The field only means "version" when `uuid_variant` is `Rfc`.
+pub fn uuid_version(u: Uuid) -> i32 {
+    return ((u.hi >> 12) & 15) as i32
+}
+
+/// The variant field of `u`. See `UuidVariant`.
+pub fn uuid_variant(u: Uuid) -> UuidVariant {
+    let top = (lsr(u.lo, 60) & 15) as i32
+    if top < 8 {
+        return UuidVariant::Ncs
+    }
+    if top < 12 {
+        return UuidVariant::Rfc
+    }
+    if top < 14 {
+        return UuidVariant::Microsoft
+    }
+    return UuidVariant::Future
+}
+
+/// The Unix millisecond timestamp in a version 7 UUID, or `None` when `u` is not an RFC-variant version 7 UUID.
+pub fn uuid_timestamp_ms(u: Uuid) -> Option<i64> {
+    if uuid_version(u) != 7 {
+        return Option::None
+    }
+    match uuid_variant(u) {
+        Rfc => { return Option::Some(lsr(u.hi, 16)) }
+        _ => { return Option::None }
+    }
+}
+
+/// Whether two UUIDs are the same 128 bits. Not constant-time.
+pub fn uuid_eq(a: Uuid, b: Uuid) -> bool {
+    return a.hi == b.hi && a.lo == b.lo
+}
+
+/// Compare two UUIDs as 128-bit unsigned numbers, which is also the order of their bytes and of their canonical text: -1 if `a` sorts first, 0 if equal, 1 if `b` sorts first.
+pub fn uuid_cmp(a: Uuid, b: Uuid) -> i32 {
+    if a.hi != b.hi {
+        if ult(a.hi, b.hi) {
+            return -1
+        }
+        return 1
+    }
+    if a.lo != b.lo {
+        if ult(a.lo, b.lo) {
+            return -1
+        }
+        return 1
+    }
+    return 0
+}
+
+/// Append the 16 bytes of `u` to `out`, in network order (the order of the text form).
+pub fn uuid_append_bytes(u: Uuid, out: &mut bytes) {
+    for i in 0..8 {
+        push(out, (lsr(u.hi, 56 - 8 * (i as i64)) & 255) as u8)
+    }
+    for i in 0..8 {
+        push(out, (lsr(u.lo, 56 - 8 * (i as i64)) & 255) as u8)
+    }
+}
+
+/// The UUID whose 16 bytes are `b`, in network order, or `None` unless `b` is exactly 16 bytes long. Any 16 bytes are accepted: version and variant are not checked.
+pub fn uuid_from_bytes(b: &[u8]) -> Option<Uuid> {
+    if len(b) != 16 {
+        return Option::None
+    }
+    return Option::Some(Uuid { hi: be_u64(b, 0), lo: be_u64(b, 8) })
+}
+
+fn hex_digit(v: i64) -> u8 {
+    if v < 10 {
+        return (48 + v) as u8
+    }
+    return (87 + v) as u8
+}
+
+fn append_hex(out: &mut bytes, x: i64, first: i64, count: i64) {
+    for i in 0..count {
+        push(out, hex_digit(lsr(x, 60 - 4 * (first + i)) & 15))
+    }
+}
+
+/// Append the canonical text of `u` to `out`: 36 bytes, lower-case hex in groups of 8-4-4-4-12 separated by `-`.
+pub fn uuid_format(u: Uuid, out: &mut bytes) {
+    append_hex(out, u.hi, 0, 8)
+    push(out, '-')
+    append_hex(out, u.hi, 8, 4)
+    push(out, '-')
+    append_hex(out, u.hi, 12, 4)
+    push(out, '-')
+    append_hex(out, u.lo, 0, 4)
+    push(out, '-')
+    append_hex(out, u.lo, 4, 12)
+}
+
+/// The canonical 36-character text of `u`, as `uuid_format` writes it.
+pub fn uuid_to_str(u: Uuid) -> str {
+    var out: bytes = seq_new()
+    uuid_format(u, &mut out)
+    return to_str(out)
+}
+
+// The value of a hex digit, or -1.
+fn hex_value(c: u8) -> i64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i64
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i64 + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i64 + 10
+    }
+    return -1
+}
+
+/// Parse a UUID from text: the 36-byte form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` or the same 32 hex digits without hyphens, in upper, lower or mixed case.
+/// Nothing else is accepted: no braces, no `urn:uuid:` prefix, no spaces,
+/// no hyphens in other places. Any 128-bit value parses; version and
+/// variant are not checked. Errors are described at `UuidError`.
+pub fn uuid_parse(text: &[u8]) -> Result<Uuid, UuidError> {
+    let n = len(text)
+    if n != 32 && n != 36 {
+        return Result::Err(UuidError::InvalidLength(n))
+    }
+    var hi: i64 = 0
+    var lo: i64 = 0
+    var digits = 0
+    for i in 0..n {
+        let c = text[i]
+        if n == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if c != '-' {
+                return Result::Err(UuidError::InvalidByte(i))
+            }
+            continue
+        }
+        let v = hex_value(c)
+        if v < 0 {
+            return Result::Err(UuidError::InvalidByte(i))
+        }
+        if digits < 16 {
+            hi = (hi << 4) | v
+        } else {
+            lo = (lo << 4) | v
+        }
+        digits = digits + 1
+    }
+    return Result::Ok(Uuid { hi: hi, lo: lo })
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+// The alphabet's size, or InvalidAlphabet.
+fn check_alphabet(alphabet: &[u8]) -> Result<i32, RandError> {
+    let n = len(alphabet)
+    if n == 0 || n > 256 {
+        return Result::Err(RandError::InvalidAlphabet)
+    }
+    var seen = [false; 256]
+    // `c as i32`: indexing a fixed array with a `u8` is an internal compiler
+    // error in cave 0.1.0-beta.1 ("array index projection value is not an
+    // integer").
+    for c in alphabet {
+        if seen[c as i32] {
+            return Result::Err(RandError::InvalidAlphabet)
+        }
+        seen[c as i32] = true
+    }
+    return Result::Ok(n)
+}
+
+/// A random token of `n` bytes from the operating system's entropy source, as `2 * n` lower-case hex digits. Suitable for secrets; 16 bytes (128 bits) or more is a sound session token.
+/// `n == 0` gives the empty string. Returns `Err(InvalidLength)` when `n`
+/// is negative or above 1073741823, and `Err(Entropy(code))` if the OS
+/// source fails.
+pub fn token_hex(n: i32) -> Result<str, RandError> {
+    if n < 0 || n > 1073741823 {
+        return Result::Err(RandError::InvalidLength)
+    }
+    var raw: bytes = seq_new()
+    let ok = entropy_append(n, &mut raw)?
+    var out: bytes = seq_new()
+    for b in &raw {
+        push(out, hex_digit((*b >> 4) as i64))
+        push(out, hex_digit((*b & 15) as i64))
+    }
+    return Result::Ok(to_str(out))
+}
+
+fn base62_alphabet() -> bytes {
+    return std::bytes_from_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+}
+
+/// A random token of `count` characters from `0-9 A-Z a-z`, from the operating system's entropy source: 5.95 bits per character, every character equally likely. Suitable for secrets; 22 characters carry 130 bits.
+/// `count == 0` gives the empty string. Returns `Err(InvalidLength)` when
+/// `count` is negative, and `Err(Entropy(code))` if the OS source fails.
+pub fn token_base62(count: i32) -> Result<str, RandError> {
+    let alphabet = base62_alphabet()
+    let id = random_id(count, &alphabet)?
+    return Result::Ok(to_str(id))
+}
+
+/// A random identifier of `count` bytes, each drawn uniformly from `alphabet`, from the operating system's entropy source (as NanoID does). Suitable for secrets, given enough length: it carries `count * log2(len(alphabet))` bits.
+/// There is no bias for any alphabet size: each random byte is masked to
+/// the smallest power of two that covers the alphabet and rejected if it
+/// falls outside, so on average fewer than two random bytes are used per
+/// output byte. The result is `bytes` because an alphabet need not be
+/// text. `count == 0` gives an empty result.
+///
+/// Returns `Err(InvalidLength)` when `count` is negative,
+/// `Err(InvalidAlphabet)` when `alphabet` is empty, longer than 256 bytes
+/// or contains a byte twice, and `Err(Entropy(code))` if the OS source
+/// fails.
+pub fn random_id(count: i32, alphabet: &[u8]) -> Result<bytes, RandError> {
+    if count < 0 {
+        return Result::Err(RandError::InvalidLength)
+    }
+    let n = check_alphabet(alphabet)?
+    var mask = 1
+    while mask < n {
+        mask = mask * 2
+    }
+    mask = mask - 1
+    var out: bytes = seq_new()
+    var pool: bytes = seq_new()
+    while len(out) < count {
+        let left = count - len(out)
+        var ask = 65536
+        if left < 40000 {
+            ask = left + left / 2 + 16
+        }
+        pool = seq_new()
+        let ok = entropy_append(ask, &mut pool)?
+        for b in &pool {
+            let v = (*b as i32) & mask
+            if v < n && len(out) < count {
+                push(out, alphabet[v])
+            }
+        }
+    }
+    return Result::Ok(out)
+}
+
+/// `random_id` with the choices made by an `Rng` (one bounded draw per byte): reproducible, for tests and simulations. NOT for secrets.
+/// The errors are those of `random_id`, without the entropy error.
+pub fn random_id_from_rng(rng: &mut Rng, count: i32, alphabet: &[u8]) -> Result<bytes, RandError> {
+    if count < 0 {
+        return Result::Err(RandError::InvalidLength)
+    }
+    let n = check_alphabet(alphabet)?
+    var out: bytes = seq_new()
+    for i in 0..count {
+        push(out, alphabet[bounded(rng, n as i64)])
+    }
+    return Result::Ok(out)
+}

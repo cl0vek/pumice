@@ -1,0 +1,2857 @@
+// Tests for Pumice. Run from the package directory:
+//
+//     cave test tests/pumice_test.cave --dep pumice=src
+//
+// Where the expected numbers come from:
+//
+//   - xoshiro256**, SplitMix64 and the jump functions: the expected values
+//     were computed with an independent Python implementation of the
+//     reference C code (Blackman and Vigna, xoshiro256starstar.c and
+//     splitmix64.c) using arbitrary-precision integers masked to 64 bits.
+//     Values at or above 2^63 are written here as the negative `i64` with
+//     the same bits. The first outputs for the state {1, 2, 3, 4} (11520, 0,
+//     1509978240, 1215971899390074240, ...) and the SplitMix64 outputs for
+//     seed 1234567 are also the vectors used by the Rust `rand_xoshiro` and
+//     `rand_core` test suites. The jump polynomials were checked separately:
+//     the same script builds the generator's 256x256 transition matrix over
+//     GF(2), raises it to the powers 2^128 and 2^192 by repeated squaring,
+//     and confirms that `jump` and `long_jump` land on the same state.
+//   - Bounded integers: the Python script implements Lemire's method with
+//     unbounded integers (a true 128-bit product and true unsigned
+//     remainder), so the vectors check this module's 32-bit-halves multiply
+//     and its unsigned arithmetic on `i64`.
+//   - PCG32: the outputs for `pcg32_srandom_r(42, 54)` are the published
+//     output of the reference `pcg32-demo` program (round 1: the six 32-bit
+//     values, the coin flips and the dice rolls), reproduced by the script.
+//   - UUIDs: RFC 9562 appendix A test vectors.
+//   - `ln`: expected values are Python's `math.log` (the C library's `log`).
+//
+// The statistical tests use fixed seeds, so they are deterministic: each
+// either always passes or always fails. Their thresholds are far out in the
+// tail (a correct generator would exceed them less than once in a million
+// seeds). The few tests that read the operating system's entropy source
+// check only properties that hold for every output, or bounds that random
+// data misses with negligible probability (below 2^-100).
+
+use std::Option
+use std::Result
+use pumice::Rng
+use pumice::Pcg32
+use pumice::RandError
+use pumice::Uuid
+use pumice::UuidError
+use pumice::UuidVariant
+use pumice::Uuid7Gen
+use pumice::AliasTable
+use pumice::Reservoir
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn max_i64() -> i64 {
+    return 9223372036854775807
+}
+
+fn min_i64() -> i64 {
+    return -9223372036854775807 - 1
+}
+
+// The next output is `want`.
+fn nx(r: &mut Rng, want: i64) -> bool {
+    let got = pumice::next_u64(r)
+    if got != want {
+        print(got)
+        return false
+    }
+    return true
+}
+
+fn state_is(r: Rng, a: i64, b: i64, c: i64, d: i64) -> bool {
+    return r.s0 == a && r.s1 == b && r.s2 == c && r.s3 == d
+}
+
+fn same_state(a: Rng, b: Rng) -> bool {
+    return state_is(a, b.s0, b.s1, b.s2, b.s3)
+}
+
+fn ekind(e: RandError) -> i32 {
+    match e {
+        EmptyRange => { return 1 }
+        InvalidLength => { return 2 }
+        InvalidWeights => { return 3 }
+        InvalidParameter => { return 4 }
+        InvalidAlphabet => { return 5 }
+        InvalidTimestamp => { return 6 }
+        Entropy(code) => { return 7 }
+    }
+}
+
+// next_i64_below, or -1 for an error.
+fn below(r: &mut Rng, n: i64) -> i64 {
+    match pumice::next_i64_below(r, n) {
+        Ok(v) => { return v }
+        Err(e) => { return -1 }
+    }
+}
+
+// range, which must succeed.
+fn rg(r: &mut Rng, lo: i64, hi: i64) -> i64 {
+    match pumice::range(r, lo, hi) {
+        Ok(v) => { return v }
+        Err(e) => {
+            let x = proc::exit_now(90)
+            return 0
+        }
+    }
+}
+
+// The error kind of a result, or 0 for Ok.
+fn i64_err(r: Result<i64, RandError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn i32_err(r: Result<i32, RandError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn f64_err(r: Result<f64, RandError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn uuid_err(r: Result<Uuid, RandError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn bytes_err(r: Result<bytes, RandError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn str_err(r: Result<str, RandError>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    if std::fabs(a - b) <= tol {
+        return true
+    }
+    print(a)
+    return false
+}
+
+fn zeros(n: i32) -> [i64] {
+    var v: [i64] = seq_new()
+    for i in 0..n {
+        push(v, 0)
+    }
+    return v
+}
+
+// Pearson's chi-squared statistic of `counts` against equal expected counts.
+fn chi2(counts: &[i64]) -> f64 {
+    var total: i64 = 0
+    for c in counts {
+        total = total + c
+    }
+    let e = (total as f64) / (len(counts) as f64)
+    var x = 0.0
+    for c in counts {
+        let d = (c as f64) - e
+        x = x + d * d / e
+    }
+    return x
+}
+
+// The same against expected counts in proportion to `weights`.
+fn chi2_weighted(counts: &[i64], weights: &[f64]) -> f64 {
+    var total: i64 = 0
+    for c in counts {
+        total = total + c
+    }
+    var wsum = 0.0
+    for w in weights {
+        wsum = wsum + w
+    }
+    var x = 0.0
+    for i in 0..len(counts) {
+        let e = (total as f64) * weights[i] / wsum
+        let d = (counts[i] as f64) - e
+        x = x + d * d / e
+    }
+    return x
+}
+
+// chi2 of `draws` values of next_i64_below(n), which must all be in range.
+fn chi2_below(seed: i64, n: i32, draws: i32) -> f64 {
+    var r = pumice::rng_from_seed(seed)
+    var counts = zeros(n)
+    for i in 0..draws {
+        let v = below(&mut r, n as i64)
+        if v < 0 || v >= (n as i64) {
+            return 1.0e30
+        }
+        counts[v] = counts[v] + 1
+    }
+    return chi2(&counts)
+}
+
+fn under(x: f64, limit: f64) -> bool {
+    if x < limit {
+        return true
+    }
+    print(x)
+    return false
+}
+
+fn f3(a: f64, b: f64, c: f64) -> [f64] {
+    var v: [f64] = seq_new()
+    push(v, a)
+    push(v, b)
+    push(v, c)
+    return v
+}
+
+fn i3(a: i64, b: i64, c: i64) -> [i64] {
+    var v: [i64] = seq_new()
+    push(v, a)
+    push(v, b)
+    push(v, c)
+    return v
+}
+
+fn parse(text: &str) -> Uuid {
+    let b = std::bytes_from_str(text)
+    match pumice::uuid_parse(&b) {
+        Ok(u) => { return u }
+        Err(e) => {
+            let x = proc::exit_now(91)
+            return pumice::uuid_nil()
+        }
+    }
+}
+
+// 0 for a UUID that parses, 1000 + n for InvalidLength(n), 2000 + at for
+// InvalidByte(at).
+fn parse_code(text: &str) -> i32 {
+    let b = std::bytes_from_str(text)
+    match pumice::uuid_parse(&b) {
+        Ok(u) => { return 0 }
+        Err(e) => {
+            match e {
+                InvalidLength(n) => { return 1000 + n }
+                InvalidByte(at) => { return 2000 + at }
+            }
+        }
+    }
+}
+
+fn formats_as(u: Uuid, want: &str) -> bool {
+    var out: bytes = seq_new()
+    pumice::uuid_format(u, &mut out)
+    if !std::bytes_eq_str(&out, want) {
+        print(&out)
+        return false
+    }
+    return true
+}
+
+fn variant_code(u: Uuid) -> i32 {
+    match pumice::uuid_variant(u) {
+        Ncs => { return 0 }
+        Rfc => { return 1 }
+        Microsoft => { return 2 }
+        Future => { return 3 }
+    }
+}
+
+fn v7r(gen: &mut Uuid7Gen, r: &mut Rng, ms: i64) -> Uuid {
+    match pumice::uuid_v7_from_rng(gen, r, ms) {
+        Ok(u) => { return u }
+        Err(e) => {
+            let x = proc::exit_now(92)
+            return pumice::uuid_nil()
+        }
+    }
+}
+
+fn is_lower_hex(b: &[u8]) -> bool {
+    for c in b {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_base62(b: &[u8]) -> bool {
+    for c in b {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether `v` holds each of 0..n-1 exactly once.
+fn is_permutation(v: &[i32], n: i32) -> bool {
+    if len(v) != n {
+        return false
+    }
+    var seen = zeros(n)
+    for x in v {
+        if x < 0 || x >= n || seen[x] != 0 {
+            return false
+        }
+        seen[x] = 1
+    }
+    return true
+}
+
+// Whether `v` holds `k` distinct values in 0..n-1.
+fn is_sample(v: &[i32], n: i32, k: i32) -> bool {
+    if len(v) != k {
+        return false
+    }
+    for i in 0..k {
+        if v[i] < 0 || v[i] >= n {
+            return false
+        }
+        for j in 0..i {
+            if v[j] == v[i] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Seeding and xoshiro256**
+// ---------------------------------------------------------------------------
+
+fn test_seed_is_splitmix64_reference_vector() -> bool {
+    // SplitMix64 from 1234567: 6457827717110365317, 3203168211198807973,
+    // 9817491932198370423, 4593380528125082431 (unsigned).
+    let r = pumice::rng_from_seed(1234567)
+    return state_is(r, 6457827717110365317, 3203168211198807973, -8629252141511181193, 4593380528125082431)
+}
+
+fn test_seed_zero_state() -> bool {
+    let r = pumice::rng_from_seed(0)
+    return state_is(r, -2152535657050944081, 7960286522194355700, 487617019471545679, -537132696929009172)
+}
+
+fn test_seed_42_state() -> bool {
+    let r = pumice::rng_from_seed(42)
+    return state_is(r, -4767286540954276203, 2949826092126892291, 5139283748462763858, 6349198060258255764)
+}
+
+fn test_xoshiro_reference_outputs_state_1234() -> bool {
+    // Unsigned: 11520, 0, 1509978240, 1215971899390074240,
+    // 1216172134540287360, 607988272756665600, 16172922978634559625,
+    // 8476171486693032832, 10595114339597558777, 2904607092377533576.
+    var r = Rng { s0: 1, s1: 2, s2: 3, s3: 4 }
+    return nx(&mut r, 11520) && nx(&mut r, 0) && nx(&mut r, 1509978240) &&
+        nx(&mut r, 1215971899390074240) && nx(&mut r, 1216172134540287360) &&
+        nx(&mut r, 607988272756665600) && nx(&mut r, -2273821095074991991) &&
+        nx(&mut r, 8476171486693032832) && nx(&mut r, -7851629734111992839) &&
+        nx(&mut r, 2904607092377533576)
+}
+
+fn test_seed_42_outputs() -> bool {
+    var r = pumice::rng_from_seed(42)
+    return nx(&mut r, 1546998764402558742) && nx(&mut r, 6990951692964543102) &&
+        nx(&mut r, -5902157311460992607) && nx(&mut r, -1389169964527427423) &&
+        nx(&mut r, -151191095644234140)
+}
+
+fn test_seed_zero_outputs() -> bool {
+    var r = pumice::rng_from_seed(0)
+    return nx(&mut r, -7355399402456485196) && nx(&mut r, -4652746763540216534) &&
+        nx(&mut r, 1900383378846508768) && nx(&mut r, 7684712102626143532) &&
+        nx(&mut r, -4925340083591827879)
+}
+
+fn test_seed_minus_one_outputs() -> bool {
+    var r = pumice::rng_from_seed(-1)
+    return nx(&mut r, -8118546653352383224) && nx(&mut r, -4290065566684577747) &&
+        nx(&mut r, -9088772293754075490) && nx(&mut r, -4655159067405239249) &&
+        nx(&mut r, -7983312046894832854)
+}
+
+fn test_copy_is_a_snapshot() -> bool {
+    var r = pumice::rng_from_seed(9)
+    let a = pumice::next_u64(&mut r)
+    var saved = r
+    let b = pumice::next_u64(&mut r)
+    let c = pumice::next_u64(&mut r)
+    return a != b && pumice::next_u64(&mut saved) == b && pumice::next_u64(&mut saved) == c
+}
+
+fn test_different_seeds_differ() -> bool {
+    var a = pumice::rng_from_seed(1)
+    var b = pumice::rng_from_seed(2)
+    return pumice::next_u64(&mut a) != pumice::next_u64(&mut b)
+}
+
+fn test_jump_seed_42() -> bool {
+    var r = pumice::rng_from_seed(42)
+    pumice::jump(&mut r)
+    if !state_is(r, -9118550074381003083, 7232381093710323886, -831081080334571476, 2563666913258560417) {
+        return false
+    }
+    return nx(&mut r, 5766981335298035530) && nx(&mut r, -5032668395946387709) && nx(&mut r, 6818771422820058410)
+}
+
+fn test_jump_state_1234() -> bool {
+    var r = Rng { s0: 1, s1: 2, s2: 3, s3: 4 }
+    pumice::jump(&mut r)
+    return state_is(r, -8324317625228856367, 8079205330032121950, 7289065458748526725, -8969279818415701936)
+}
+
+fn test_long_jump_seed_42() -> bool {
+    var r = pumice::rng_from_seed(42)
+    pumice::long_jump(&mut r)
+    if !state_is(r, 2041699259862288916, -2262200079767015463, -6031957245725972404, -2662659672920902714) {
+        return false
+    }
+    return nx(&mut r, -6871143419065625543) && nx(&mut r, -6225821572218758895) && nx(&mut r, -2047223608948492687)
+}
+
+fn test_long_jump_state_1234() -> bool {
+    var r = Rng { s0: 1, s1: 2, s2: 3, s3: 4 }
+    pumice::long_jump(&mut r)
+    return state_is(r, 678511610814637056, -2596244294217022186, 6002989639035333134, 3559352929785830385)
+}
+
+fn test_fork_returns_current_stream_and_jumps_parent() -> bool {
+    var parent = pumice::rng_from_seed(42)
+    var child = pumice::fork(&mut parent)
+    var jumped = pumice::rng_from_seed(42)
+    pumice::jump(&mut jumped)
+    return same_state(parent, jumped) && nx(&mut child, 1546998764402558742) &&
+        nx(&mut parent, 5766981335298035530)
+}
+
+fn test_fork_twice_gives_three_distinct_streams() -> bool {
+    var r = pumice::rng_from_seed(5)
+    var a = pumice::fork(&mut r)
+    var b = pumice::fork(&mut r)
+    let x = pumice::next_u64(&mut a)
+    let y = pumice::next_u64(&mut b)
+    let z = pumice::next_u64(&mut r)
+    return x != y && y != z && x != z
+}
+
+fn test_from_bytes_is_little_endian_words() -> bool {
+    var seed: bytes = seq_new()
+    for i in 0..32 {
+        push(seed, i as u8)
+    }
+    match pumice::rng_from_bytes(&seed) {
+        Ok(r0) => {
+            var r = r0
+            if !state_is(r, 506097522914230528, 1084818905618843912, 1663540288323457296, 2242261671028070680) {
+                return false
+            }
+            return nx(&mut r, -4889344622997064371) && nx(&mut r, 2706373525000986293) && nx(&mut r, 88962455226424365)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_from_bytes_high_bytes() -> bool {
+    var seed: bytes = seq_new()
+    for i in 0..32 {
+        push(seed, 255)
+    }
+    match pumice::rng_from_bytes(&seed) {
+        Ok(r) => { return state_is(r, -1, -1, -1, -1) }
+        Err(e) => { return false }
+    }
+}
+
+fn from_bytes_len_err(n: i32) -> i32 {
+    var seed: bytes = seq_new()
+    for i in 0..n {
+        push(seed, 7)
+    }
+    match pumice::rng_from_bytes(&seed) {
+        Ok(r) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn test_from_bytes_wrong_length() -> bool {
+    return from_bytes_len_err(0) == 2 && from_bytes_len_err(31) == 2 && from_bytes_len_err(33) == 2 &&
+        from_bytes_len_err(8) == 2 && from_bytes_len_err(32) == 0
+}
+
+fn test_from_bytes_all_zero_falls_back_to_seed_zero() -> bool {
+    var seed: bytes = seq_new()
+    for i in 0..32 {
+        push(seed, 0)
+    }
+    match pumice::rng_from_bytes(&seed) {
+        Ok(r) => { return same_state(r, pumice::rng_from_seed(0)) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_all_zero_state_becomes_seed_zero() -> bool {
+    // The all-zero state would return 0 for ever, and would make every
+    // rejection loop spin. It is replaced on first use.
+    var z = Rng { s0: 0, s1: 0, s2: 0, s3: 0 }
+    var y = Rng { s0: 0, s1: 0, s2: 0, s3: 0 }
+    var x = Rng { s0: 0, s1: 0, s2: 0, s3: 0 }
+    var w = Rng { s0: 0, s1: 0, s2: 0, s3: 0 }
+    var seeded = pumice::rng_from_seed(0)
+    var jumped = pumice::rng_from_seed(0)
+    pumice::jump(&mut jumped)
+    pumice::jump(&mut y)
+    let child = pumice::fork(&mut w)
+    let n = pumice::standard_normal(&mut x)
+    return nx(&mut z, -7355399402456485196) && below(&mut z, 3) >= 0 && same_state(y, jumped) &&
+        same_state(child, seeded) && same_state(w, jumped) && n == n
+}
+
+fn test_from_entropy_gives_distinct_nonzero_states() -> bool {
+    match pumice::rng_from_entropy() {
+        Ok(a) => {
+            match pumice::rng_from_entropy() {
+                Ok(b) => {
+                    let zero = a.s0 == 0 && a.s1 == 0 && a.s2 == 0 && a.s3 == 0
+                    return !zero && !same_state(a, b)
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+fn test_next_u32_is_high_half() -> bool {
+    var r = pumice::rng_from_seed(42)
+    return pumice::next_u32(&mut r) == 360188718 && pumice::next_u32(&mut r) == 1627707782 &&
+        pumice::next_u32(&mut r) == 2920764210 && pumice::next_u32(&mut r) == 3971525959
+}
+
+fn test_next_u32_stays_in_range() -> bool {
+    var r = pumice::rng_from_seed(3)
+    var top = false
+    for i in 0..5000 {
+        let v = pumice::next_u32(&mut r)
+        if v < 0 || v > 4294967295 {
+            return false
+        }
+        if v >= 2147483648 {
+            top = true
+        }
+    }
+    return top
+}
+
+fn test_next_f64_vectors() -> bool {
+    var r = pumice::rng_from_seed(42)
+    return pumice::next_f64(&mut r) == 0.08386297105988216 && pumice::next_f64(&mut r) == 0.3789802506626686 &&
+        pumice::next_f64(&mut r) == 0.6800434110281394 && pumice::next_f64(&mut r) == 0.9246929453253876
+}
+
+fn test_next_f64_in_unit_interval_on_53_bit_grid() -> bool {
+    var r = pumice::rng_from_seed(11)
+    for i in 0..20000 {
+        let x = pumice::next_f64(&mut r)
+        if x < 0.0 || x >= 1.0 {
+            return false
+        }
+        let scaled = x * 9007199254740992.0
+        if std::floor(scaled) != scaled {
+            return false
+        }
+    }
+    return true
+}
+
+// A state whose next output is all ones: this s1 solves
+// rotl(s1 * 5, 7) * 9 == 2^64 - 1 (found with the Python script).
+fn all_ones_next() -> Rng {
+    return Rng { s0: 1, s1: 5748594724359139783, s2: 3, s3: 4 }
+}
+
+fn test_largest_output_maps_to_the_top_of_every_range() -> bool {
+    var a = all_ones_next()
+    var b = all_ones_next()
+    var c = all_ones_next()
+    var d = all_ones_next()
+    var e = all_ones_next()
+    var f = all_ones_next()
+    return pumice::next_u64(&mut a) == -1 && pumice::next_f64(&mut b) == 0.9999999999999999 &&
+        pumice::next_u32(&mut c) == 4294967295 && below(&mut d, 10) == 9 && rg(&mut e, 1, 6) == 6 &&
+        pumice::next_bool(&mut f)
+}
+
+fn test_zero_output_maps_to_zero() -> bool {
+    // s1 == 0 makes the next output 0.
+    var a = Rng { s0: 1, s1: 0, s2: 3, s3: 4 }
+    var b = Rng { s0: 1, s1: 0, s2: 3, s3: 4 }
+    var c = Rng { s0: 1, s1: 0, s2: 3, s3: 4 }
+    return pumice::next_f64(&mut a) == 0.0 && pumice::next_u32(&mut b) == 0 && !pumice::next_bool(&mut c)
+}
+
+fn test_next_f64_mean_and_variance() -> bool {
+    var r = pumice::rng_from_seed(2024)
+    var sum = 0.0
+    var sq = 0.0
+    let n = 200000
+    for i in 0..n {
+        let x = pumice::next_f64(&mut r)
+        sum = sum + x
+        sq = sq + x * x
+    }
+    let mean = sum / (n as f64)
+    let variance = sq / (n as f64) - mean * mean
+    // Expected 1/2 and 1/12; the standard error of the mean is 0.00065.
+    return close(mean, 0.5, 0.004) && close(variance, 0.08333333333333333, 0.002)
+}
+
+fn test_next_f64_deciles_uniform() -> bool {
+    var r = pumice::rng_from_seed(77)
+    var counts = zeros(10)
+    for i in 0..100000 {
+        let cell = (pumice::next_f64(&mut r) * 10.0) as i32
+        counts[cell] = counts[cell] + 1
+    }
+    return under(chi2(&counts), 45.0)
+}
+
+fn test_next_bool_is_top_bit() -> bool {
+    // Seed 42's outputs start: positive, positive, then six negative.
+    var r = pumice::rng_from_seed(42)
+    if pumice::next_bool(&mut r) || pumice::next_bool(&mut r) {
+        return false
+    }
+    for i in 0..6 {
+        if !pumice::next_bool(&mut r) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_next_bool_is_balanced() -> bool {
+    var r = pumice::rng_from_seed(8)
+    var heads = 0
+    for i in 0..100000 {
+        if pumice::next_bool(&mut r) {
+            heads = heads + 1
+        }
+    }
+    // Standard deviation 158.
+    return heads > 49000 && heads < 51000
+}
+
+fn test_chance_extremes() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    for i in 0..2000 {
+        if pumice::chance(&mut r, 0.0) || pumice::chance(&mut r, -1.0) || pumice::chance(&mut r, nan) ||
+            pumice::chance(&mut r, 0.0 - inf) {
+            return false
+        }
+        if !pumice::chance(&mut r, 1.0) || !pumice::chance(&mut r, 2.5) || !pumice::chance(&mut r, inf) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_chance_uses_one_output_whatever_p() -> bool {
+    var a = pumice::rng_from_seed(6)
+    var b = pumice::rng_from_seed(6)
+    let x = pumice::chance(&mut a, 0.0)
+    let y = pumice::chance(&mut a, 1.0)
+    let z = pumice::chance(&mut a, 0.0 / 0.0)
+    pumice::next_u64(&mut b)
+    pumice::next_u64(&mut b)
+    pumice::next_u64(&mut b)
+    return same_state(a, b)
+}
+
+fn test_chance_frequency() -> bool {
+    var r = pumice::rng_from_seed(31)
+    var hits = 0
+    for i in 0..100000 {
+        if pumice::chance(&mut r, 0.25) {
+            hits = hits + 1
+        }
+    }
+    // Expected 25000, standard deviation 137.
+    return hits > 24200 && hits < 25800
+}
+
+fn test_fill_bytes_little_endian_and_partial() -> bool {
+    // Outputs 0x15780b2e0c2ec716 and 0x6104d9866d113a7e: eleven bytes.
+    var r = pumice::rng_from_seed(42)
+    var out: bytes = seq_new()
+    pumice::fill_bytes(&mut r, 11, &mut out)
+    var want: bytes = seq_new()
+    push(want, 22)
+    push(want, 199)
+    push(want, 46)
+    push(want, 12)
+    push(want, 46)
+    push(want, 11)
+    push(want, 120)
+    push(want, 21)
+    push(want, 126)
+    push(want, 58)
+    push(want, 17)
+    return std::bytes_eq(&out, &want)
+}
+
+fn test_fill_bytes_zero_and_negative_do_nothing() -> bool {
+    var r = pumice::rng_from_seed(42)
+    let before = r
+    var out: bytes = seq_new()
+    push(out, 9)
+    pumice::fill_bytes(&mut r, 0, &mut out)
+    pumice::fill_bytes(&mut r, -5, &mut out)
+    pumice::fill_bytes(&mut r, -2147483647, &mut out)
+    return len(out) == 1 && out[0] == 9 && same_state(r, before)
+}
+
+fn test_fill_bytes_appends_and_counts_outputs() -> bool {
+    var a = pumice::rng_from_seed(4)
+    var b = pumice::rng_from_seed(4)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "id:")
+    pumice::fill_bytes(&mut a, 16, &mut out)
+    pumice::next_u64(&mut b)
+    pumice::next_u64(&mut b)
+    if !same_state(a, b) || len(out) != 19 || !std::bytes_eq_str(out[0:3], "id:") {
+        return false
+    }
+    // One more byte costs one more output.
+    pumice::fill_bytes(&mut a, 1, &mut out)
+    pumice::next_u64(&mut b)
+    return same_state(a, b) && len(out) == 20
+}
+
+fn test_fill_bytes_byte_values_uniform() -> bool {
+    var r = pumice::rng_from_seed(55)
+    var out: bytes = seq_new()
+    pumice::fill_bytes(&mut r, 256000, &mut out)
+    var counts = zeros(256)
+    for b in &out {
+        counts[*b] = counts[*b] + 1
+    }
+    // 255 degrees of freedom.
+    return len(out) == 256000 && under(chi2(&counts), 400.0)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded integers
+// ---------------------------------------------------------------------------
+
+fn below6(seed: i64, n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> bool {
+    var r = pumice::rng_from_seed(seed)
+    let got_a = below(&mut r, n)
+    let got_b = below(&mut r, n)
+    let got_c = below(&mut r, n)
+    let got_d = below(&mut r, n)
+    let got_e = below(&mut r, n)
+    let got_f = below(&mut r, n)
+    if got_a != a || got_b != b || got_c != c || got_d != d || got_e != e || got_f != f {
+        print(got_a)
+        print(got_b)
+        print(got_c)
+        return false
+    }
+    return true
+}
+
+fn test_below_small_bounds_vectors() -> bool {
+    return below6(7, 1, 0, 0, 0, 0, 0, 0) && below6(7, 2, 1, 0, 1, 1, 1, 1) &&
+        below6(7, 3, 2, 0, 2, 2, 2, 2) && below6(7, 6, 4, 1, 5, 5, 5, 5) &&
+        below6(7, 10, 7, 2, 8, 9, 9, 8) && below6(7, 1000, 700, 278, 839, 981, 990, 872)
+}
+
+fn test_below_two_to_32_vector() -> bool {
+    return below6(7, 4294967296, 3008953079, 1197227414, 3606172489, 4213782643, 4255712492, 3748535523)
+}
+
+fn test_below_large_bounds_vectors() -> bool {
+    // 2^62 + 12345, 2^63 - 1 and 3 * 2^61: the 128-bit product matters here.
+    return below6(7, 4611686018427400249, 1285513147583699109, 3872098226623170274, 4524514661162306527,
+            4024959370558737704, 280169515587410178, 481625069074505088) &&
+        below6(7, 9223372036854775807, 6461677535414237996, 2571026295167391336, 7744196453246319818,
+            9049029322324588831, 9139072988219048331, 8049918741117453859) &&
+        below6(7, 6917529027641081856, 4846258151560678497, 1928269721375543502, 5808147339934739864,
+            6037439055838090395, 420254273381114143, 722437603611755698)
+}
+
+fn test_below_invalid_bounds_are_errors() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let before = r
+    return i64_err(pumice::next_i64_below(&mut r, 0)) == 1 && i64_err(pumice::next_i64_below(&mut r, -1)) == 1 &&
+        i64_err(pumice::next_i64_below(&mut r, min_i64())) == 1 && same_state(r, before)
+}
+
+fn test_below_one_is_zero() -> bool {
+    var r = pumice::rng_from_seed(12)
+    for i in 0..1000 {
+        if below(&mut r, 1) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_below_max_bound_in_range() -> bool {
+    var r = pumice::rng_from_seed(13)
+    var big = false
+    for i in 0..5000 {
+        let v = below(&mut r, max_i64())
+        if v < 0 {
+            return false
+        }
+        if v > 4611686018427387904 {
+            big = true
+        }
+    }
+    return big
+}
+
+fn test_range_die_vector() -> bool {
+    var r = pumice::rng_from_seed(7)
+    return rg(&mut r, 1, 6) == 5 && rg(&mut r, 1, 6) == 2 && rg(&mut r, 1, 6) == 6 && rg(&mut r, 1, 6) == 6 &&
+        rg(&mut r, 1, 6) == 6 && rg(&mut r, 1, 6) == 6 && rg(&mut r, 1, 6) == 1 && rg(&mut r, 1, 6) == 1 &&
+        rg(&mut r, 1, 6) == 3 && rg(&mut r, 1, 6) == 1 && rg(&mut r, 1, 6) == 4 && rg(&mut r, 1, 6) == 5
+}
+
+fn test_range_negative_to_positive_vector() -> bool {
+    var r = pumice::rng_from_seed(7)
+    return rg(&mut r, -3, 3) == 1 && rg(&mut r, -3, 3) == -2 && rg(&mut r, -3, 3) == 2 && rg(&mut r, -3, 3) == 3 &&
+        rg(&mut r, -3, 3) == 3 && rg(&mut r, -3, 3) == 3 && rg(&mut r, -3, 3) == -3 && rg(&mut r, -3, 3) == -3 &&
+        rg(&mut r, -3, 3) == -1 && rg(&mut r, -3, 3) == -2 && rg(&mut r, -3, 3) == 0 && rg(&mut r, -3, 3) == 2
+}
+
+fn test_range_full_i64_span() -> bool {
+    // 2^64 values: the raw outputs.
+    var r = pumice::rng_from_seed(7)
+    return rg(&mut r, min_i64(), max_i64()) == -5523389002881075622 &&
+        rg(&mut r, min_i64(), max_i64()) == 5142052590334782674 &&
+        rg(&mut r, min_i64(), max_i64()) == -2958351167216911978
+}
+
+fn test_range_span_two_to_64_minus_one() -> bool {
+    // 2^64 - 1 values: the span does not fit an i64, and is handled as an
+    // unsigned bit pattern.
+    var a = pumice::rng_from_seed(7)
+    var b = pumice::rng_from_seed(7)
+    return rg(&mut a, min_i64(), max_i64() - 1) == 3699983033973700185 &&
+        rg(&mut a, min_i64(), max_i64() - 1) == -4081319446519993135 &&
+        rg(&mut a, min_i64(), max_i64() - 1) == 6265020869637863829 &&
+        rg(&mut b, min_i64() + 1, max_i64()) == 3699983033973700186 &&
+        rg(&mut b, min_i64() + 1, max_i64()) == -4081319446519993134 &&
+        rg(&mut b, min_i64() + 1, max_i64()) == 6265020869637863830
+}
+
+fn test_range_span_just_over_two_to_63() -> bool {
+    // -1..MAX is 2^63 + 1 values; one draw in two is rejected.
+    var r = pumice::rng_from_seed(7)
+    return rg(&mut r, -1, max_i64()) == 6461677535414237996 && rg(&mut r, -1, max_i64()) == 7744196453246319818 &&
+        rg(&mut r, -1, max_i64()) == 9049029322324588831
+}
+
+fn test_range_single_value() -> bool {
+    var r = pumice::rng_from_seed(2)
+    return rg(&mut r, 5, 5) == 5 && rg(&mut r, -9, -9) == -9 && rg(&mut r, 0, 0) == 0 &&
+        rg(&mut r, min_i64(), min_i64()) == min_i64() && rg(&mut r, max_i64(), max_i64()) == max_i64()
+}
+
+fn test_range_lo_above_hi_is_error() -> bool {
+    var r = pumice::rng_from_seed(2)
+    let before = r
+    return i64_err(pumice::range(&mut r, 1, 0)) == 1 && i64_err(pumice::range(&mut r, max_i64(), min_i64())) == 1 &&
+        i64_err(pumice::range(&mut r, 0, -1)) == 1 && i64_err(pumice::range(&mut r, 3, 4)) == 0 &&
+        i64_err(pumice::range(&mut r, 7, 7)) == 0 && before.s0 != r.s0
+}
+
+fn test_range_stays_inside_at_the_extremes() -> bool {
+    var r = pumice::rng_from_seed(21)
+    var low_seen = zeros(3)
+    var high_seen = zeros(3)
+    for i in 0..3000 {
+        let a = rg(&mut r, min_i64(), min_i64() + 2)
+        let b = rg(&mut r, max_i64() - 2, max_i64())
+        if a > min_i64() + 2 || b < max_i64() - 2 {
+            return false
+        }
+        low_seen[a - min_i64()] = 1
+        high_seen[b - (max_i64() - 2)] = 1
+    }
+    return low_seen[0] + low_seen[1] + low_seen[2] == 3 && high_seen[0] + high_seen[1] + high_seen[2] == 3
+}
+
+fn test_range_uniform_over_seven_values() -> bool {
+    var r = pumice::rng_from_seed(99)
+    var counts = zeros(7)
+    for i in 0..70000 {
+        let v = rg(&mut r, -3, 3)
+        if v < -3 || v > 3 {
+            return false
+        }
+        counts[v + 3] = counts[v + 3] + 1
+    }
+    return under(chi2(&counts), 40.0)
+}
+
+// Chi-squared uniformity of next_i64_below. The limits are beyond the
+// one-in-a-million point of the chi-squared distribution with n - 1 degrees
+// of freedom.
+fn test_chi2_bound_2() -> bool {
+    return under(chi2_below(101, 2, 100000), 25.0)
+}
+
+fn test_chi2_bound_3() -> bool {
+    return under(chi2_below(102, 3, 120000), 30.0)
+}
+
+fn test_chi2_bound_6() -> bool {
+    return under(chi2_below(103, 6, 120000), 40.0)
+}
+
+fn test_chi2_bound_10() -> bool {
+    return under(chi2_below(104, 10, 100000), 50.0)
+}
+
+fn test_chi2_bound_16() -> bool {
+    return under(chi2_below(105, 16, 160000), 60.0)
+}
+
+fn test_chi2_bound_100() -> bool {
+    return under(chi2_below(106, 100, 200000), 200.0)
+}
+
+fn test_chi2_bound_1000() -> bool {
+    return under(chi2_below(107, 1000, 500000), 1250.0)
+}
+
+fn test_no_modulo_bias_at_three_times_two_to_61() -> bool {
+    // n = 3 * 2^61. 2^64 = 2n + 2^62, so `x mod n` would return a value
+    // below 2^62 three times as often as two: the thirds of 0..n-1 would get
+    // 37.5%, 37.5% and 25%. An unbiased method gives each a third.
+    var r = pumice::rng_from_seed(108)
+    var counts = zeros(3)
+    let third: i64 = 2305843009213693952
+    for i in 0..90000 {
+        let v = below(&mut r, 6917529027641081856)
+        if v < 0 || v >= 6917529027641081856 {
+            return false
+        }
+        let cell = v / third
+        counts[cell] = counts[cell] + 1
+    }
+    // With the modulo bias the statistic would be about 2800.
+    return under(chi2(&counts), 30.0)
+}
+
+fn test_no_modulo_bias_over_two_to_63() -> bool {
+    // MIN..2^62-1 is 3 * 2^62 values, more than 2^63: `x mod n` would
+    // return the lowest third twice as often as each of the other two.
+    var r = pumice::rng_from_seed(109)
+    var counts = zeros(3)
+    let lo = min_i64()
+    let hi: i64 = 4611686018427387903
+    let third: i64 = 4611686018427387904
+    for i in 0..90000 {
+        let v = rg(&mut r, lo, hi)
+        if v > hi {
+            return false
+        }
+        var cell = 0
+        if v >= -third {
+            cell = 1
+        }
+        if v >= 0 {
+            cell = 2
+        }
+        counts[cell] = counts[cell] + 1
+    }
+    return under(chi2(&counts), 30.0)
+}
+
+// ---------------------------------------------------------------------------
+// PCG32
+// ---------------------------------------------------------------------------
+
+fn test_pcg32_reference_demo_outputs() -> bool {
+    // pcg32-demo, round 1: 0xa15c02b7 0x7b47f409 0xba1d3330 0x83d2f293
+    // 0xbfa4784b 0xcbed606e.
+    var g = pumice::pcg32_new(42, 54)
+    return pumice::pcg32_next_u32(&mut g) == 2707161783 && pumice::pcg32_next_u32(&mut g) == 2068313097 &&
+        pumice::pcg32_next_u32(&mut g) == 3122475824 && pumice::pcg32_next_u32(&mut g) == 2211639955 &&
+        pumice::pcg32_next_u32(&mut g) == 3215226955 && pumice::pcg32_next_u32(&mut g) == 3421331566
+}
+
+fn pcg_below(g: &mut Pcg32, n: i64) -> i64 {
+    match pumice::pcg32_below(g, n) {
+        Ok(v) => { return v }
+        Err(e) => { return -1 }
+    }
+}
+
+fn test_pcg32_reference_demo_coins_and_rolls() -> bool {
+    // The demo continues with 65 coin flips (boundedrand 2, 1 is heads) and
+    // 33 dice rolls (boundedrand 6, plus 1).
+    var g = pumice::pcg32_new(42, 54)
+    for i in 0..6 {
+        pumice::pcg32_next_u32(&mut g)
+    }
+    let coins = "HHTTTHTHHHTHTTTHHHHHTTTHHHTHTHTHTTHTTTHHHHHHTTTTHHTTTTTHTTTTTTTHT"
+    var got: bytes = seq_new()
+    for i in 0..65 {
+        if pcg_below(&mut g, 2) == 1 {
+            push(got, 'H')
+        } else {
+            push(got, 'T')
+        }
+    }
+    if !std::bytes_eq_str(&got, &coins) {
+        return false
+    }
+    let rolls = "341122324324335231315141564662633"
+    var dice: bytes = seq_new()
+    for i in 0..33 {
+        push(dice, (pcg_below(&mut g, 6) + 49) as u8)
+    }
+    return std::bytes_eq_str(&dice, &rolls)
+}
+
+fn test_pcg32_seeding_state() -> bool {
+    let g = pumice::pcg32_new(42, 54)
+    let z = pumice::pcg32_new(0, 0)
+    return g.state == 1753877967969059832 && g.inc == 109 && z.state == 6364136223846793006 && z.inc == 1
+}
+
+fn test_pcg32_zero_seed_outputs() -> bool {
+    var g = pumice::pcg32_new(0, 0)
+    return pumice::pcg32_next_u32(&mut g) == 3837872008 && pumice::pcg32_next_u32(&mut g) == 932996374 &&
+        pumice::pcg32_next_u32(&mut g) == 1548399547
+}
+
+fn test_pcg32_copy_replays() -> bool {
+    var g = pumice::pcg32_new(1, 2)
+    var h = g
+    for i in 0..50 {
+        if pumice::pcg32_next_u32(&mut g) != pumice::pcg32_next_u32(&mut h) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_pcg32_streams_differ() -> bool {
+    var a = pumice::pcg32_new(42, 1)
+    var b = pumice::pcg32_new(42, 2)
+    return pumice::pcg32_next_u32(&mut a) != pumice::pcg32_next_u32(&mut b)
+}
+
+fn test_pcg32_below_bounds_checked() -> bool {
+    var g = pumice::pcg32_new(42, 54)
+    return i64_err(pumice::pcg32_below(&mut g, 0)) == 1 && i64_err(pumice::pcg32_below(&mut g, -3)) == 1 &&
+        i64_err(pumice::pcg32_below(&mut g, 4294967297)) == 1 && i64_err(pumice::pcg32_below(&mut g, min_i64())) == 1 &&
+        i64_err(pumice::pcg32_below(&mut g, 4294967296)) == 0 && pcg_below(&mut g, 1) == 0
+}
+
+fn test_pcg32_below_full_width_is_raw_output() -> bool {
+    var g = pumice::pcg32_new(42, 54)
+    return pcg_below(&mut g, 4294967296) == 2707161783 && pcg_below(&mut g, 4294967296) == 2068313097
+}
+
+fn test_pcg32_below_uniform() -> bool {
+    var g = pumice::pcg32_new(7, 11)
+    var counts = zeros(7)
+    for i in 0..70000 {
+        let v = pcg_below(&mut g, 7)
+        if v < 0 || v > 6 {
+            return false
+        }
+        counts[v] = counts[v] + 1
+    }
+    return under(chi2(&counts), 40.0)
+}
+
+fn test_pcg32_hand_made_even_increment_still_advances() -> bool {
+    // inc = 0 would freeze the reference generator at state 0; the lowest
+    // bit of inc is read as 1, so this is the stream of pcg32_new's inc 1.
+    var g = Pcg32 { state: 0, inc: 0 }
+    var h = Pcg32 { state: 0, inc: 1 }
+    for i in 0..20 {
+        if pumice::pcg32_next_u32(&mut g) != pumice::pcg32_next_u32(&mut h) {
+            return false
+        }
+    }
+    return pcg_below(&mut g, 3) >= 0 && g.state != 0
+}
+
+fn test_pcg32_output_range() -> bool {
+    var g = pumice::pcg32_new(-1, -1)
+    var top = false
+    for i in 0..5000 {
+        let v = pumice::pcg32_next_u32(&mut g)
+        if v < 0 || v > 4294967295 {
+            return false
+        }
+        if v >= 2147483648 {
+            top = true
+        }
+    }
+    return top
+}
+
+// ---------------------------------------------------------------------------
+// ln
+// ---------------------------------------------------------------------------
+
+// Within 3 units in the last place: a relative error of 3 * 2^-52.
+fn ln_is(x: f64, want: f64) -> bool {
+    let got = pumice::ln(x)
+    if std::fabs(got - want) > std::fabs(want) * 6.7e-16 {
+        print(got)
+        return false
+    }
+    return true
+}
+
+fn test_ln_known_values() -> bool {
+    return ln_is(0.1, -2.3025850929940455) && ln_is(0.5, -0.6931471805599453) &&
+        ln_is(0.7, -0.35667494393873245) && ln_is(1.5, 0.4054651081081644) &&
+        ln_is(2.0, 0.6931471805599453) && ln_is(2.718281828459045, 1.0) &&
+        ln_is(10.0, 2.302585092994046) && ln_is(10000000000.0, 23.025850929940457) &&
+        ln_is(123456.789, 11.723646487185881)
+}
+
+fn test_ln_of_one_is_exactly_zero() -> bool {
+    return pumice::ln(1.0) == 0.0
+}
+
+fn test_ln_next_to_one() -> bool {
+    return ln_is(0.9999999999999999, -1.1102230246251565e-16) && ln_is(1.0000000000000002, 2.2204460492503128e-16)
+}
+
+fn test_ln_extreme_magnitudes() -> bool {
+    // The largest double, the smallest normal, a tiny normal and the
+    // smallest subnormal.
+    return ln_is(1.7976931348623157e308, 709.782712893384) && ln_is(2.2250738585072014e-308, -708.3964185322641) &&
+        ln_is(1.0e-300, -690.7755278982137) && ln_is(5.0e-324, -744.4400719213812)
+}
+
+fn test_ln_special_values() -> bool {
+    let inf = 1.0 / 0.0
+    let nan = 0.0 / 0.0
+    let of_negative = pumice::ln(-1.0)
+    let of_nan = pumice::ln(nan)
+    let of_neg_inf = pumice::ln(0.0 - inf)
+    return pumice::ln(0.0) == 0.0 - inf && pumice::ln(-0.0) == 0.0 - inf && pumice::ln(inf) == inf &&
+        of_negative != of_negative && of_nan != of_nan && of_neg_inf != of_neg_inf
+}
+
+fn test_ln_is_monotonic_and_additive() -> bool {
+    var prev = pumice::ln(0.001)
+    var x = 0.002
+    while x < 50.0 {
+        let y = pumice::ln(x)
+        if y <= prev {
+            return false
+        }
+        // ln(2x) - ln(x) is ln 2.
+        if std::fabs((pumice::ln(2.0 * x) - y) - 0.6931471805599453) > 4.0e-15 {
+            return false
+        }
+        prev = y
+        x = x * 1.37
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Normal and exponential
+// ---------------------------------------------------------------------------
+
+fn test_standard_normal_moments() -> bool {
+    var r = pumice::rng_from_seed(314159)
+    let n = 200000
+    var sum = 0.0
+    var sq = 0.0
+    var cube = 0.0
+    var fourth = 0.0
+    var inside = 0
+    for i in 0..n {
+        let x = pumice::standard_normal(&mut r)
+        if x != x || x - x != 0.0 {
+            return false
+        }
+        sum = sum + x
+        sq = sq + x * x
+        cube = cube + x * x * x
+        fourth = fourth + x * x * x * x
+        if x > -1.0 && x < 1.0 {
+            inside = inside + 1
+        }
+    }
+    let nf = n as f64
+    // Mean 0 (standard error 0.0022), variance 1 (0.0032), third moment 0
+    // (0.0087), fourth moment 3 (0.022), 68.27% within one deviation.
+    return close(sum / nf, 0.0, 0.015) && close(sq / nf, 1.0, 0.02) && close(cube / nf, 0.0, 0.05) &&
+        close(fourth / nf, 3.0, 0.12) && close((inside as f64) / nf, 0.6826894921370859, 0.006)
+}
+
+fn test_standard_normal_tails_are_symmetric() -> bool {
+    var r = pumice::rng_from_seed(2718)
+    var above = 0
+    var below_two = 0
+    var above_two = 0
+    for i in 0..200000 {
+        let x = pumice::standard_normal(&mut r)
+        if x > 0.0 {
+            above = above + 1
+        }
+        if x < -2.0 {
+            below_two = below_two + 1
+        }
+        if x > 2.0 {
+            above_two = above_two + 1
+        }
+    }
+    // P(x > 2) is 0.02275: expect 4550 each side, deviation 67.
+    return above > 99000 && above < 101000 && below_two > 4200 && below_two < 4900 &&
+        above_two > 4200 && above_two < 4900
+}
+
+fn test_normal_mean_and_sd() -> bool {
+    var r = pumice::rng_from_seed(1618)
+    let n = 100000
+    var sum = 0.0
+    var sq = 0.0
+    for i in 0..n {
+        match pumice::normal(&mut r, 10.0, 2.0) {
+            Ok(x) => {
+                sum = sum + x
+                sq = sq + x * x
+            }
+            Err(e) => { return false }
+        }
+    }
+    let mean = sum / (n as f64)
+    let variance = sq / (n as f64) - mean * mean
+    return close(mean, 10.0, 0.04) && close(variance, 4.0, 0.12)
+}
+
+fn test_normal_is_mean_plus_sd_times_standard() -> bool {
+    var a = pumice::rng_from_seed(5)
+    var b = pumice::rng_from_seed(5)
+    let z = pumice::standard_normal(&mut a)
+    match pumice::normal(&mut b, -3.0, 0.5) {
+        Ok(x) => { return x == -3.0 + 0.5 * z && same_state(a, b) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_normal_zero_sd_is_the_mean() -> bool {
+    var r = pumice::rng_from_seed(5)
+    match pumice::normal(&mut r, 7.25, 0.0) {
+        Ok(x) => { return x == 7.25 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_normal_invalid_parameters() -> bool {
+    var r = pumice::rng_from_seed(5)
+    let before = r
+    let inf = 1.0 / 0.0
+    let nan = 0.0 / 0.0
+    return f64_err(pumice::normal(&mut r, 0.0, -1.0)) == 4 && f64_err(pumice::normal(&mut r, 0.0, nan)) == 4 &&
+        f64_err(pumice::normal(&mut r, 0.0, inf)) == 4 && f64_err(pumice::normal(&mut r, nan, 1.0)) == 4 &&
+        f64_err(pumice::normal(&mut r, inf, 1.0)) == 4 && f64_err(pumice::normal(&mut r, 0.0 - inf, 1.0)) == 4 &&
+        same_state(r, before)
+}
+
+fn test_standard_exponential_moments() -> bool {
+    var r = pumice::rng_from_seed(57721)
+    let n = 200000
+    var sum = 0.0
+    var sq = 0.0
+    var over_one = 0
+    for i in 0..n {
+        let x = pumice::standard_exponential(&mut r)
+        if x < 0.0 || x - x != 0.0 {
+            return false
+        }
+        sum = sum + x
+        sq = sq + x * x
+        if x > 1.0 {
+            over_one = over_one + 1
+        }
+    }
+    let nf = n as f64
+    let mean = sum / nf
+    // Mean 1, variance 1, P(x > 1) = 1/e.
+    return close(mean, 1.0, 0.015) && close(sq / nf - mean * mean, 1.0, 0.04) &&
+        close((over_one as f64) / nf, 0.36787944117144233, 0.006)
+}
+
+fn test_exponential_rate_scales_the_mean() -> bool {
+    var r = pumice::rng_from_seed(4669)
+    let n = 100000
+    var sum = 0.0
+    for i in 0..n {
+        match pumice::exponential(&mut r, 4.0) {
+            Ok(x) => {
+                if x < 0.0 {
+                    return false
+                }
+                sum = sum + x
+            }
+            Err(e) => { return false }
+        }
+    }
+    return close(sum / (n as f64), 0.25, 0.005)
+}
+
+fn test_exponential_invalid_rates() -> bool {
+    var r = pumice::rng_from_seed(5)
+    let before = r
+    let inf = 1.0 / 0.0
+    return f64_err(pumice::exponential(&mut r, 0.0)) == 4 && f64_err(pumice::exponential(&mut r, -2.0)) == 4 &&
+        f64_err(pumice::exponential(&mut r, 0.0 / 0.0)) == 4 && f64_err(pumice::exponential(&mut r, inf)) == 4 &&
+        same_state(r, before) && f64_err(pumice::exponential(&mut r, 1.0e-300)) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Weighted choice
+// ---------------------------------------------------------------------------
+
+fn test_weighted_index_frequencies() -> bool {
+    var w: [f64] = seq_new()
+    push(w, 1.0)
+    push(w, 2.0)
+    push(w, 3.0)
+    push(w, 4.0)
+    var r = pumice::rng_from_seed(1001)
+    var counts = zeros(4)
+    for i in 0..100000 {
+        match pumice::weighted_index(&mut r, &w) {
+            Ok(k) => { counts[k] = counts[k] + 1 }
+            Err(e) => { return false }
+        }
+    }
+    return under(chi2_weighted(&counts, &w), 35.0)
+}
+
+fn test_weighted_index_never_returns_a_zero_weight() -> bool {
+    var w: [f64] = seq_new()
+    push(w, 0.0)
+    push(w, 5.0)
+    push(w, 0.0)
+    push(w, 0.5)
+    push(w, 0.0)
+    var r = pumice::rng_from_seed(1002)
+    var ones = 0
+    for i in 0..20000 {
+        match pumice::weighted_index(&mut r, &w) {
+            Ok(k) => {
+                if k != 1 && k != 3 {
+                    return false
+                }
+                if k == 1 {
+                    ones = ones + 1
+                }
+            }
+            Err(e) => { return false }
+        }
+    }
+    // Expected 10/11 of 20000 = 18182, deviation 41.
+    return ones > 17900 && ones < 18450
+}
+
+fn test_weighted_index_single_weight() -> bool {
+    var w: [f64] = seq_new()
+    push(w, 0.001)
+    var r = pumice::rng_from_seed(3)
+    return i32_err(pumice::weighted_index(&mut r, &w)) == 0
+}
+
+fn test_weighted_index_tiny_and_huge_weights() -> bool {
+    // 1e-300 against 1e300: always the heavy one; and three weights of
+    // 5e307 do not overflow.
+    var r = pumice::rng_from_seed(3)
+    let a = f3(1.0e-300, 1.0e300, 0.0)
+    let b = f3(5.0e307, 5.0e307, 5.0e307)
+    for i in 0..100 {
+        match pumice::weighted_index(&mut r, &a) {
+            Ok(k) => {
+                if k != 1 {
+                    return false
+                }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return i32_err(pumice::weighted_index(&mut r, &b)) == 0
+}
+
+fn test_weighted_index_invalid_weights() -> bool {
+    var r = pumice::rng_from_seed(3)
+    let before = r
+    let empty: [f64] = seq_new()
+    let inf = 1.0 / 0.0
+    return i32_err(pumice::weighted_index(&mut r, &empty)) == 3 &&
+        i32_err(pumice::weighted_index(&mut r, &f3(1.0, -0.5, 1.0))) == 3 &&
+        i32_err(pumice::weighted_index(&mut r, &f3(1.0, 0.0 / 0.0, 1.0))) == 3 &&
+        i32_err(pumice::weighted_index(&mut r, &f3(1.0, inf, 1.0))) == 3 &&
+        i32_err(pumice::weighted_index(&mut r, &f3(0.0, 0.0, 0.0))) == 3 &&
+        i32_err(pumice::weighted_index(&mut r, &f3(1.0e308, 1.0e308, 1.0e308))) == 3 &&
+        same_state(r, before)
+}
+
+fn test_weighted_index_i64_vector() -> bool {
+    var w: [i64] = seq_new()
+    push(w, 1)
+    push(w, 0)
+    push(w, 3)
+    push(w, 6)
+    let want = "0233333333323233"
+    var got: bytes = seq_new()
+    var r = pumice::rng_from_seed(42)
+    for i in 0..16 {
+        match pumice::weighted_index_i64(&mut r, &w) {
+            Ok(k) => { push(got, (48 + k) as u8) }
+            Err(e) => { return false }
+        }
+    }
+    return std::bytes_eq_str(&got, &want)
+}
+
+fn test_weighted_index_i64_frequencies() -> bool {
+    let w = i3(5, 1, 2)
+    let wf = f3(5.0, 1.0, 2.0)
+    var r = pumice::rng_from_seed(1003)
+    var counts = zeros(3)
+    for i in 0..80000 {
+        match pumice::weighted_index_i64(&mut r, &w) {
+            Ok(k) => { counts[k] = counts[k] + 1 }
+            Err(e) => { return false }
+        }
+    }
+    return under(chi2_weighted(&counts, &wf), 30.0)
+}
+
+fn test_weighted_index_i64_largest_total() -> bool {
+    // A total of exactly the largest i64 is accepted; one more is not.
+    var r = pumice::rng_from_seed(1)
+    let fits = i3(max_i64() - 1, 0, 1)
+    let over = i3(max_i64(), 0, 1)
+    let alone = i3(0, max_i64(), 0)
+    match pumice::weighted_index_i64(&mut r, &alone) {
+        Ok(k) => {
+            if k != 1 {
+                return false
+            }
+        }
+        Err(e) => { return false }
+    }
+    return i32_err(pumice::weighted_index_i64(&mut r, &fits)) == 0 && i32_err(pumice::weighted_index_i64(&mut r, &over)) == 3
+}
+
+fn test_weighted_index_i64_invalid_weights() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let before = r
+    let empty: [i64] = seq_new()
+    return i32_err(pumice::weighted_index_i64(&mut r, &empty)) == 3 &&
+        i32_err(pumice::weighted_index_i64(&mut r, &i3(0, 0, 0))) == 3 &&
+        i32_err(pumice::weighted_index_i64(&mut r, &i3(1, -1, 5))) == 3 &&
+        i32_err(pumice::weighted_index_i64(&mut r, &i3(min_i64(), 1, 1))) == 3 &&
+        i32_err(pumice::weighted_index_i64(&mut r, &i3(max_i64(), max_i64(), max_i64()))) == 3 &&
+        same_state(r, before)
+}
+
+fn alias_draw(r: &mut Rng, t: &AliasTable) -> i32 {
+    match pumice::alias_sample(r, t) {
+        Some(i) => { return i }
+        None => { return -1 }
+    }
+}
+
+fn test_alias_table_frequencies() -> bool {
+    var w: [f64] = seq_new()
+    push(w, 10.0)
+    push(w, 1.0)
+    push(w, 0.5)
+    push(w, 4.0)
+    push(w, 2.5)
+    push(w, 7.0)
+    match pumice::alias_new(&w) {
+        Ok(t) => {
+            if len(t.prob) != 6 || len(t.alias) != 6 {
+                return false
+            }
+            var r = pumice::rng_from_seed(1004)
+            var counts = zeros(6)
+            for i in 0..150000 {
+                let k = alias_draw(&mut r, &t)
+                if k < 0 || k > 5 {
+                    return false
+                }
+                counts[k] = counts[k] + 1
+            }
+            return under(chi2_weighted(&counts, &w), 40.0)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_alias_table_equal_weights_uniform() -> bool {
+    var w: [f64] = seq_new()
+    for i in 0..7 {
+        push(w, 3.0)
+    }
+    match pumice::alias_new(&w) {
+        Ok(t) => {
+            var r = pumice::rng_from_seed(1005)
+            var counts = zeros(7)
+            for i in 0..70000 {
+                let k = alias_draw(&mut r, &t)
+                if k < 0 {
+                    return false
+                }
+                counts[k] = counts[k] + 1
+            }
+            return under(chi2(&counts), 40.0)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_alias_table_never_returns_a_zero_weight() -> bool {
+    var w: [f64] = seq_new()
+    push(w, 0.0)
+    push(w, 1.0)
+    push(w, 0.0)
+    push(w, 0.0)
+    push(w, 3.0)
+    match pumice::alias_new(&w) {
+        Ok(t) => {
+            var r = pumice::rng_from_seed(1006)
+            var fours = 0
+            for i in 0..40000 {
+                let k = alias_draw(&mut r, &t)
+                if k != 1 && k != 4 {
+                    return false
+                }
+                if k == 4 {
+                    fours = fours + 1
+                }
+            }
+            // Expected 30000, deviation 87.
+            return fours > 29500 && fours < 30500
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_alias_table_single_weight() -> bool {
+    var w: [f64] = seq_new()
+    push(w, 2.0)
+    match pumice::alias_new(&w) {
+        Ok(t) => {
+            var r = pumice::rng_from_seed(1)
+            return alias_draw(&mut r, &t) == 0 && alias_draw(&mut r, &t) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn alias_err(w: &[f64]) -> i32 {
+    match pumice::alias_new(w) {
+        Ok(t) => { return 0 }
+        Err(e) => { return ekind(e) }
+    }
+}
+
+fn test_alias_new_invalid_weights() -> bool {
+    let empty: [f64] = seq_new()
+    let inf = 1.0 / 0.0
+    return alias_err(&empty) == 3 && alias_err(&f3(1.0, -1.0, 1.0)) == 3 && alias_err(&f3(0.0, 0.0, 0.0)) == 3 &&
+        alias_err(&f3(1.0, 0.0 / 0.0, 1.0)) == 3 && alias_err(&f3(inf, 1.0, 1.0)) == 3 &&
+        alias_err(&f3(1.0e308, 1.0e308, 0.0)) == 3 && alias_err(&f3(1.0, 2.0, 3.0)) == 0
+}
+
+fn test_alias_sample_rejects_hand_made_tables() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let empty = AliasTable { prob: seq_new(), alias: seq_new() }
+    var p: [f64] = seq_new()
+    push(p, 0.0)
+    push(p, 0.0)
+    var a: [i32] = seq_new()
+    push(a, 1)
+    let uneven = AliasTable { prob: p, alias: a }
+    var p2: [f64] = seq_new()
+    push(p2, 0.0)
+    var a2: [i32] = seq_new()
+    push(a2, 9)
+    let wild = AliasTable { prob: p2, alias: a2 }
+    return alias_draw(&mut r, &empty) == -1 && alias_draw(&mut r, &uneven) == -1 && alias_draw(&mut r, &wild) == -1
+}
+
+// ---------------------------------------------------------------------------
+// Shuffle and choice
+// ---------------------------------------------------------------------------
+
+fn test_shuffle_vector() -> bool {
+    // Fisher-Yates from the top with seed 42: 9 1 4 2 8 7 6 5 3 0.
+    var v = std::index_order(10)
+    var r = pumice::rng_from_seed(42)
+    pumice::shuffle(&mut r, &mut v)
+    return v[0] == 9 && v[1] == 1 && v[2] == 4 && v[3] == 2 && v[4] == 8 && v[5] == 7 && v[6] == 6 &&
+        v[7] == 5 && v[8] == 3 && v[9] == 0
+}
+
+fn test_shuffle_empty_and_single_use_no_randomness() -> bool {
+    var r = pumice::rng_from_seed(42)
+    let before = r
+    var none: [i64] = seq_new()
+    var one: [i64] = seq_new()
+    push(one, 5)
+    pumice::shuffle(&mut r, &mut none)
+    pumice::shuffle(&mut r, &mut one)
+    return len(none) == 0 && len(one) == 1 && one[0] == 5 && same_state(r, before)
+}
+
+fn test_shuffle_keeps_every_element() -> bool {
+    var r = pumice::rng_from_seed(17)
+    var v = std::index_order(1000)
+    pumice::shuffle(&mut r, &mut v)
+    var moved = 0
+    for i in 0..1000 {
+        if v[i] != i {
+            moved = moved + 1
+        }
+    }
+    return is_permutation(&v, 1000) && moved > 900
+}
+
+fn test_shuffle_owning_elements() -> bool {
+    var names: [str] = seq_new()
+    push(names, "ash")
+    push(names, "basalt")
+    push(names, "chert")
+    push(names, "dolomite")
+    push(names, "flint")
+    var r = pumice::rng_from_seed(42)
+    pumice::shuffle(&mut r, &mut names)
+    var total = 0
+    var letters = 0
+    for n in &names {
+        total = total + len(n)
+        letters = letters + (n[0] as i32)
+    }
+    // The permutation of 5 with seed 42: draws 4, 3, 2, 1 give j = 0, 1, 2, 1.
+    let first = &names[0]
+    return len(names) == 5 && total == 27 && letters == 97 + 98 + 99 + 100 + 102 && first[0] == 'f'
+}
+
+fn test_shuffle_byte_buffer_elements() -> bool {
+    var rows: [bytes] = seq_new()
+    for i in 0..6 {
+        var b: bytes = seq_new()
+        push(b, (65 + i) as u8)
+        push(rows, b)
+    }
+    var r = pumice::rng_from_seed(3)
+    pumice::shuffle(&mut r, &mut rows)
+    var mask = 0
+    for b in &rows {
+        if len(b) != 1 {
+            return false
+        }
+        mask = mask | (1 << ((b[0] as i32) - 65))
+    }
+    return mask == 63
+}
+
+fn test_shuffle_three_elements_uniform() -> bool {
+    var r = pumice::rng_from_seed(2001)
+    var counts = zeros(27)
+    for i in 0..60000 {
+        var v = std::index_order(3)
+        pumice::shuffle(&mut r, &mut v)
+        let code = v[0] * 9 + v[1] * 3 + v[2]
+        counts[code] = counts[code] + 1
+    }
+    var seen: [i64] = seq_new()
+    for c in counts {
+        if c > 0 {
+            push(seen, c)
+        }
+    }
+    // Exactly the 6 permutations, 5 degrees of freedom.
+    return len(seen) == 6 && under(chi2(&seen), 40.0)
+}
+
+fn test_shuffle_four_elements_uniform() -> bool {
+    var r = pumice::rng_from_seed(2002)
+    var counts = zeros(256)
+    for i in 0..120000 {
+        var v = std::index_order(4)
+        pumice::shuffle(&mut r, &mut v)
+        let code = v[0] * 64 + v[1] * 16 + v[2] * 4 + v[3]
+        counts[code] = counts[code] + 1
+    }
+    var seen: [i64] = seq_new()
+    for c in counts {
+        if c > 0 {
+            push(seen, c)
+        }
+    }
+    // Exactly the 24 permutations, 23 degrees of freedom.
+    return len(seen) == 24 && under(chi2(&seen), 80.0)
+}
+
+fn pick(r: &mut Rng, count: i32) -> i32 {
+    match pumice::choose_index(r, count) {
+        Some(i) => { return i }
+        None => { return -1 }
+    }
+}
+
+fn test_choose_index_empty_is_none() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let before = r
+    return pick(&mut r, 0) == -1 && pick(&mut r, -1) == -1 && pick(&mut r, -2147483647) == -1 && same_state(r, before)
+}
+
+fn test_choose_index_vector() -> bool {
+    var r = pumice::rng_from_seed(42)
+    return pick(&mut r, 7) == 0 && pick(&mut r, 7) == 2 && pick(&mut r, 7) == 4 && pick(&mut r, 7) == 6 &&
+        pick(&mut r, 7) == 6 && pick(&mut r, 7) == 5 && pick(&mut r, 1) == 0
+}
+
+fn test_choose_index_uniform_and_in_range() -> bool {
+    var r = pumice::rng_from_seed(2003)
+    var counts = zeros(5)
+    for i in 0..50000 {
+        let k = pick(&mut r, 5)
+        if k < 0 || k > 4 {
+            return false
+        }
+        counts[k] = counts[k] + 1
+    }
+    return under(chi2(&counts), 35.0)
+}
+
+fn test_choose_index_largest_count() -> bool {
+    var r = pumice::rng_from_seed(2004)
+    var high = false
+    for i in 0..2000 {
+        let k = pick(&mut r, 2147483647)
+        if k < 0 {
+            return false
+        }
+        if k > 1073741824 {
+            high = true
+        }
+    }
+    return high
+}
+
+// ---------------------------------------------------------------------------
+// Sampling without replacement
+// ---------------------------------------------------------------------------
+
+fn test_sample_indices_partial_shuffle_vector() -> bool {
+    var r = pumice::rng_from_seed(42)
+    let s = pumice::sample_indices(&mut r, 10, 4)
+    return len(s) == 4 && s[0] == 0 && s[1] == 4 && s[2] == 7 && s[3] == 9
+}
+
+fn test_sample_indices_floyd_vector() -> bool {
+    var r = pumice::rng_from_seed(42)
+    let s = pumice::sample_indices(&mut r, 100, 5)
+    return len(s) == 5 && s[0] == 8 && s[1] == 36 && s[2] == 99 && s[3] == 66 && s[4] == 91
+}
+
+fn test_sample_indices_huge_n_small_k() -> bool {
+    // Memory is proportional to k, not n.
+    var r = pumice::rng_from_seed(42)
+    let s = pumice::sample_indices(&mut r, 2147483647, 4)
+    return len(s) == 4 && s[0] == 180094358 && s[1] == 813853890 && s[2] == 1460382103 && s[3] == 1985762978
+}
+
+fn test_sample_indices_k_above_n_is_a_permutation() -> bool {
+    var r = pumice::rng_from_seed(42)
+    let s = pumice::sample_indices(&mut r, 5, 9)
+    var q = pumice::rng_from_seed(8)
+    let t = pumice::sample_indices(&mut q, 50, 2147483647)
+    return len(s) == 5 && s[0] == 0 && s[1] == 2 && s[2] == 4 && s[3] == 1 && s[4] == 3 && is_permutation(&t, 50)
+}
+
+fn test_sample_indices_empty_cases() -> bool {
+    var r = pumice::rng_from_seed(42)
+    let before = r
+    let a = pumice::sample_indices(&mut r, 0, 3)
+    let b = pumice::sample_indices(&mut r, 10, 0)
+    let c = pumice::sample_indices(&mut r, -4, 3)
+    let d = pumice::sample_indices(&mut r, 10, -1)
+    let e = pumice::sample_indices(&mut r, -2147483647, -2147483647)
+    return len(a) == 0 && len(b) == 0 && len(c) == 0 && len(d) == 0 && len(e) == 0 && same_state(r, before)
+}
+
+fn test_sample_indices_distinct_and_in_range() -> bool {
+    var r = pumice::rng_from_seed(3001)
+    // Both methods, and the boundary between them (k == n / 4).
+    let a = pumice::sample_indices(&mut r, 1000, 250)
+    let b = pumice::sample_indices(&mut r, 1000, 251)
+    let c = pumice::sample_indices(&mut r, 1000, 999)
+    let d = pumice::sample_indices(&mut r, 100000, 300)
+    let e = pumice::sample_indices(&mut r, 1, 1)
+    let f = pumice::sample_indices(&mut r, 7, 1)
+    let g = pumice::sample_indices(&mut r, 2147483647, 500)
+    return is_sample(&a, 1000, 250) && is_sample(&b, 1000, 251) && is_sample(&c, 1000, 999) &&
+        is_sample(&d, 100000, 300) && is_sample(&e, 1, 1) && is_sample(&f, 7, 1) && is_sample(&g, 2147483647, 500)
+}
+
+fn test_sample_indices_full_sample_is_a_permutation() -> bool {
+    var r = pumice::rng_from_seed(3002)
+    let s = pumice::sample_indices(&mut r, 200, 200)
+    return is_permutation(&s, 200)
+}
+
+// Every ordered pair of distinct indices is equally likely.
+fn pair_chi2(seed: i64, n: i32, draws: i32) -> f64 {
+    var r = pumice::rng_from_seed(seed)
+    var counts = zeros(n * n)
+    for i in 0..draws {
+        let s = pumice::sample_indices(&mut r, n, 2)
+        if !is_sample(&s, n, 2) {
+            return 1.0e30
+        }
+        let code = s[0] * n + s[1]
+        counts[code] = counts[code] + 1
+    }
+    var seen: [i64] = seq_new()
+    for c in counts {
+        if c > 0 {
+            push(seen, c)
+        }
+    }
+    if len(seen) != n * (n - 1) {
+        return 1.0e30
+    }
+    return chi2(&seen)
+}
+
+fn test_sample_indices_ordered_pairs_uniform_partial_shuffle() -> bool {
+    // n = 4, k = 2: 12 ordered pairs, 11 degrees of freedom.
+    return under(pair_chi2(3003, 4, 60000), 55.0)
+}
+
+fn test_sample_indices_ordered_pairs_uniform_floyd() -> bool {
+    // n = 9, k = 2 (k <= n / 4, so Floyd's method): 72 ordered pairs.
+    return under(pair_chi2(3004, 9, 144000), 160.0)
+}
+
+fn test_sample_indices_inclusion_uniform_floyd() -> bool {
+    // n = 20, k = 5: each index is in the sample a quarter of the time, and
+    // equally often in each position.
+    var r = pumice::rng_from_seed(3005)
+    var counts = zeros(100)
+    for i in 0..40000 {
+        let s = pumice::sample_indices(&mut r, 20, 5)
+        if !is_sample(&s, 20, 5) {
+            return false
+        }
+        for p in 0..5 {
+            let code = p * 20 + s[p]
+            counts[code] = counts[code] + 1
+        }
+    }
+    // 100 cells; the counts are not independent, which only lowers the
+    // statistic.
+    return under(chi2(&counts), 200.0)
+}
+
+// ---------------------------------------------------------------------------
+// Reservoir sampling
+// ---------------------------------------------------------------------------
+
+fn test_reservoir_slot_fills_in_order() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let before = r
+    return pumice::reservoir_slot(&mut r, 3, 0) == 0 && pumice::reservoir_slot(&mut r, 3, 1) == 1 &&
+        pumice::reservoir_slot(&mut r, 3, 2) == 2 && same_state(r, before)
+}
+
+fn test_reservoir_slot_invalid_arguments() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let before = r
+    return pumice::reservoir_slot(&mut r, 0, 0) == -1 && pumice::reservoir_slot(&mut r, -1, 5) == -1 &&
+        pumice::reservoir_slot(&mut r, 3, -1) == -1 && pumice::reservoir_slot(&mut r, 3, min_i64()) == -1 &&
+        pumice::reservoir_slot(&mut r, 3, max_i64()) == -1 && same_state(r, before)
+}
+
+fn test_reservoir_slot_probability() -> bool {
+    // Item number 9 (the tenth) of a stream enters a reservoir of 3 with
+    // probability 3/10, each slot equally often.
+    var r = pumice::rng_from_seed(4001)
+    var counts = zeros(3)
+    var passed = 0
+    for i in 0..100000 {
+        let s = pumice::reservoir_slot(&mut r, 3, 9)
+        if s < -1 || s > 2 {
+            return false
+        }
+        if s < 0 {
+            passed = passed + 1
+        } else {
+            counts[s] = counts[s] + 1
+        }
+    }
+    // Expected 70000 passed over, deviation 145.
+    return passed > 69200 && passed < 70800 && under(chi2(&counts), 30.0)
+}
+
+fn test_reservoir_slot_huge_stream_position() -> bool {
+    var r = pumice::rng_from_seed(4002)
+    for i in 0..1000 {
+        let s = pumice::reservoir_slot(&mut r, 2147483647, max_i64() - 1)
+        if s < -1 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_reservoir_short_stream_keeps_everything_in_order() -> bool {
+    var r = pumice::rng_from_seed(1)
+    var res: Reservoir<i64> = pumice::reservoir_new(5)
+    let a = pumice::reservoir_add(&mut r, &mut res, 10)
+    let b = pumice::reservoir_add(&mut r, &mut res, 20)
+    let c = pumice::reservoir_add(&mut r, &mut res, 30)
+    return a && b && c && res.seen == 3 && res.capacity == 5 && len(res.items) == 3 && res.items[0] == 10 &&
+        res.items[1] == 20 && res.items[2] == 30
+}
+
+fn test_reservoir_never_exceeds_capacity() -> bool {
+    var r = pumice::rng_from_seed(4003)
+    var res: Reservoir<i64> = pumice::reservoir_new(4)
+    var kept = 0
+    for i in 0..1000 {
+        if pumice::reservoir_add(&mut r, &mut res, i as i64) {
+            kept = kept + 1
+        }
+    }
+    if len(res.items) != 4 || res.seen != 1000 || kept < 4 {
+        return false
+    }
+    for x in res.items {
+        if x < 0 || x > 999 {
+            return false
+        }
+    }
+    // Distinct stream items.
+    return res.items[0] != res.items[1] && res.items[0] != res.items[2] && res.items[0] != res.items[3] &&
+        res.items[1] != res.items[2] && res.items[1] != res.items[3] && res.items[2] != res.items[3]
+}
+
+fn test_reservoir_zero_and_negative_capacity_keep_nothing() -> bool {
+    var r = pumice::rng_from_seed(1)
+    var none: Reservoir<i64> = pumice::reservoir_new(0)
+    var negative: Reservoir<i64> = pumice::reservoir_new(-7)
+    let a = pumice::reservoir_add(&mut r, &mut none, 1)
+    let b = pumice::reservoir_add(&mut r, &mut negative, 1)
+    return !a && !b && len(none.items) == 0 && len(negative.items) == 0 && negative.capacity == 0 && none.seen == 1
+}
+
+fn test_reservoir_every_item_equally_likely() -> bool {
+    // A stream of 10 into a reservoir of 3: each item survives 3 times in 10.
+    var r = pumice::rng_from_seed(4004)
+    var counts = zeros(10)
+    for trial in 0..40000 {
+        var res: Reservoir<i32> = pumice::reservoir_new(3)
+        for i in 0..10 {
+            pumice::reservoir_add(&mut r, &mut res, i)
+        }
+        if len(res.items) != 3 {
+            return false
+        }
+        for x in res.items {
+            counts[x] = counts[x] + 1
+        }
+    }
+    return under(chi2(&counts), 50.0)
+}
+
+fn test_reservoir_owning_elements() -> bool {
+    var r = pumice::rng_from_seed(4005)
+    var res: Reservoir<bytes> = pumice::reservoir_new(2)
+    for i in 0..50 {
+        var line: bytes = seq_new()
+        std::append_str(&mut line, "line ")
+        std::append_i64_decimal(&mut line, i as i64)
+        pumice::reservoir_add(&mut r, &mut res, line)
+    }
+    if len(res.items) != 2 || res.seen != 50 {
+        return false
+    }
+    let a = &res.items[0]
+    let b = &res.items[1]
+    return std::bytes_starts_with_str(a, "line ") && std::bytes_starts_with_str(b, "line ") && !std::bytes_eq(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// UUID: RFC 9562 vectors, parsing and formatting
+// ---------------------------------------------------------------------------
+
+fn test_uuid_rfc9562_a3_version_4_vector() -> bool {
+    // RFC 9562 appendix A.3: 919108f7-52d1-4320-9bac-f847db4148a8,
+    // ver 4, var 0b10.
+    let u = parse("919108f7-52d1-4320-9bac-f847db4148a8")
+    return u.hi == -7957569208247565536 && u.lo == -7229130314331633496 && pumice::uuid_version(u) == 4 &&
+        variant_code(u) == 1 && formats_as(u, "919108f7-52d1-4320-9bac-f847db4148a8")
+}
+
+fn test_uuid_rfc9562_a6_version_7_vector() -> bool {
+    // RFC 9562 appendix A.6: 017F22E2-79B0-7CC3-98C4-DC0C0C07398F:
+    // unix_ts_ms 0x017F22E279B0 (2022-02-22 19:22:22.000 UTC), ver 7,
+    // rand_a 0xCC3, var 0b10, rand_b 0x18C4DC0C0C07398F.
+    let u = parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F")
+    if pumice::uuid_version(u) != 7 || variant_code(u) != 1 {
+        return false
+    }
+    match pumice::uuid_timestamp_ms(u) {
+        Some(ms) => {
+            if ms != 1645557742000 {
+                return false
+            }
+        }
+        None => { return false }
+    }
+    match pumice::uuid_v7_from_parts(1645557742000, 3267, 1784793296645077391) {
+        Ok(built) => { return pumice::uuid_eq(built, u) && formats_as(built, "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_uuid_rfc9562_other_versions() -> bool {
+    // Appendix A.1, A.2, A.4, A.5 and B.1: versions 1, 3, 5, 6 and 8.
+    return pumice::uuid_version(parse("C232AB00-9414-11EC-B3C8-9F6BDECED846")) == 1 &&
+        pumice::uuid_version(parse("5df41881-3aed-3515-88a7-2f4a814cf09e")) == 3 &&
+        pumice::uuid_version(parse("2ed6657d-e927-568b-95e1-2665a8aea6a2")) == 5 &&
+        pumice::uuid_version(parse("1EC9414C-232A-6B00-B3C8-9F6BDECED846")) == 6 &&
+        pumice::uuid_version(parse("2489E9AD-2EE2-8E00-8EC9-32D5F69181C0")) == 8 &&
+        variant_code(parse("C232AB00-9414-11EC-B3C8-9F6BDECED846")) == 1 &&
+        variant_code(parse("2489E9AD-2EE2-8E00-8EC9-32D5F69181C0")) == 1
+}
+
+fn test_uuid_nil_and_max() -> bool {
+    let nil = pumice::uuid_nil()
+    let max = pumice::uuid_max()
+    return formats_as(nil, "00000000-0000-0000-0000-000000000000") &&
+        formats_as(max, "ffffffff-ffff-ffff-ffff-ffffffffffff") && pumice::uuid_is_nil(nil) &&
+        !pumice::uuid_is_nil(max) && pumice::uuid_is_max(max) && !pumice::uuid_is_max(nil) &&
+        pumice::uuid_version(nil) == 0 && pumice::uuid_version(max) == 15 && variant_code(nil) == 0 &&
+        variant_code(max) == 3 && pumice::uuid_eq(parse("00000000-0000-0000-0000-000000000000"), nil) &&
+        pumice::uuid_eq(parse("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"), max)
+}
+
+fn test_uuid_is_nil_needs_both_halves() -> bool {
+    return !pumice::uuid_is_nil(Uuid { hi: 0, lo: 1 }) && !pumice::uuid_is_nil(Uuid { hi: 1, lo: 0 }) &&
+        !pumice::uuid_is_max(Uuid { hi: -1, lo: 0 }) && !pumice::uuid_is_max(Uuid { hi: 0, lo: -1 })
+}
+
+fn test_uuid_parse_without_hyphens() -> bool {
+    let a = parse("919108f752d143209bacf847db4148a8")
+    let b = parse("919108F752D143209BACF847DB4148A8")
+    let want = parse("919108f7-52d1-4320-9bac-f847db4148a8")
+    return pumice::uuid_eq(a, want) && pumice::uuid_eq(b, want)
+}
+
+fn test_uuid_parse_mixed_case() -> bool {
+    let a = parse("AbCdEf01-2345-6789-aBcD-eF0123456789")
+    return formats_as(a, "abcdef01-2345-6789-abcd-ef0123456789") && a.hi == -6066930334832433271
+}
+
+fn test_uuid_parse_invalid_lengths() -> bool {
+    return parse_code("") == 1000 && parse_code("919108f7") == 1008 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148a") == 1035 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148a8a") == 1037 &&
+        parse_code("919108f752d143209bacf847db4148a") == 1031 &&
+        parse_code("919108f752d143209bacf847db4148a8a") == 1033 &&
+        parse_code("{919108f7-52d1-4320-9bac-f847db4148a8}") == 1038 &&
+        parse_code("urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8") == 1045 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148a8\n") == 1037
+}
+
+fn test_uuid_parse_invalid_bytes() -> bool {
+    return parse_code("g19108f7-52d1-4320-9bac-f847db4148a8") == 2000 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148aG") == 2035 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db 148a8") == 2030 &&
+        parse_code("919108f752d143209bacf847db4148ax") == 2031 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148a\n") == 2035 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148\xc3\xa9") == 2034
+}
+
+fn test_uuid_parse_misplaced_hyphens() -> bool {
+    // 36 bytes need `-` at 8, 13, 18 and 23, and only there.
+    return parse_code("919108f7052d1-4320-9bac-f847db4148a8") == 2008 &&
+        parse_code("919108f7-52d104320-9bac-f847db4148a8") == 2013 &&
+        parse_code("919108f7-52d1-432009bac-f847db4148a8") == 2018 &&
+        parse_code("919108f7-52d1-4320-9bac0f847db4148a8") == 2023 &&
+        parse_code("9191-8f7-52d1-4320-9bac-f847db4148a8") == 2004 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148-8") == 2034 &&
+        parse_code("919108f7_52d1_4320_9bac_f847db4148a8") == 2008 &&
+        parse_code("919108f7-52d143209bacf847db4148a8") == 1033 &&
+        parse_code("-19108f752d143209bacf847db4148a8") == 2000 &&
+        parse_code("919108f7-52d1-4320-9bac-f847db4148a8") == 0
+}
+
+fn test_uuid_parse_binary_input_does_not_trap() -> bool {
+    var b: bytes = seq_new()
+    for i in 0..36 {
+        push(b, (220 + i) as u8)
+    }
+    var z: bytes = seq_new()
+    for i in 0..32 {
+        push(z, 0)
+    }
+    match pumice::uuid_parse(&b) {
+        Ok(u) => { return false }
+        Err(e) => { }
+    }
+    match pumice::uuid_parse(&z) {
+        Ok(u) => { return false }
+        Err(e) => { return true }
+    }
+}
+
+fn test_uuid_parse_slice_of_a_larger_buffer() -> bool {
+    let line = std::bytes_from_str("id=919108f7-52d1-4320-9bac-f847db4148a8;")
+    match pumice::uuid_parse(line[3:39]) {
+        Ok(u) => { return pumice::uuid_version(u) == 4 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_uuid_format_layout() -> bool {
+    let u = Uuid { hi: 81985529216486895, lo: -81985529216486896 }
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "x")
+    pumice::uuid_format(u, &mut out)
+    let s = pumice::uuid_to_str(u)
+    // 0x0123456789abcdef and 0xfedcba9876543210.
+    return std::bytes_eq_str(&out, "x01234567-89ab-cdef-fedc-ba9876543210") && len(s) == 36 &&
+        std::bytes_eq_str(out[1:37], &s)
+}
+
+fn test_uuid_format_parse_round_trip() -> bool {
+    var r = pumice::rng_from_seed(5001)
+    for i in 0..2000 {
+        // Any 128 bits, not only valid versions.
+        let u = Uuid { hi: pumice::next_u64(&mut r), lo: pumice::next_u64(&mut r) }
+        var text: bytes = seq_new()
+        pumice::uuid_format(u, &mut text)
+        if len(text) != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-' {
+            return false
+        }
+        match pumice::uuid_parse(&text) {
+            Ok(back) => {
+                if !pumice::uuid_eq(back, u) {
+                    return false
+                }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return true
+}
+
+fn test_uuid_bytes_are_network_order() -> bool {
+    let u = parse("919108f7-52d1-4320-9bac-f847db4148a8")
+    var b: bytes = seq_new()
+    pumice::uuid_append_bytes(u, &mut b)
+    return len(b) == 16 && b[0] == 145 && b[1] == 145 && b[2] == 8 && b[3] == 247 && b[6] == 67 && b[7] == 32 &&
+        b[8] == 155 && b[9] == 172 && b[14] == 72 && b[15] == 168
+}
+
+fn test_uuid_bytes_round_trip() -> bool {
+    var r = pumice::rng_from_seed(5002)
+    for i in 0..500 {
+        let u = Uuid { hi: pumice::next_u64(&mut r), lo: pumice::next_u64(&mut r) }
+        var b: bytes = seq_new()
+        pumice::uuid_append_bytes(u, &mut b)
+        match pumice::uuid_from_bytes(&b) {
+            Some(back) => {
+                if !pumice::uuid_eq(back, u) {
+                    return false
+                }
+            }
+            None => { return false }
+        }
+    }
+    return true
+}
+
+fn from_bytes_ok(n: i32) -> bool {
+    var b: bytes = seq_new()
+    for i in 0..n {
+        push(b, 255)
+    }
+    match pumice::uuid_from_bytes(&b) {
+        Some(u) => { return pumice::uuid_is_max(u) }
+        None => { return false }
+    }
+}
+
+fn test_uuid_from_bytes_needs_16_bytes() -> bool {
+    return from_bytes_ok(16) && !from_bytes_ok(0) && !from_bytes_ok(15) && !from_bytes_ok(17) && !from_bytes_ok(32)
+}
+
+fn test_uuid_cmp_is_unsigned() -> bool {
+    let low = Uuid { hi: 1, lo: 0 }
+    let high = Uuid { hi: -1, lo: 0 }
+    let mid = Uuid { hi: max_i64(), lo: -1 }
+    let top = Uuid { hi: min_i64(), lo: 0 }
+    return pumice::uuid_cmp(low, high) == -1 && pumice::uuid_cmp(high, low) == 1 && pumice::uuid_cmp(mid, top) == -1 &&
+        pumice::uuid_cmp(pumice::uuid_nil(), pumice::uuid_max()) == -1 &&
+        pumice::uuid_cmp(pumice::uuid_max(), pumice::uuid_nil()) == 1
+}
+
+fn test_uuid_cmp_low_half_breaks_ties() -> bool {
+    let a = Uuid { hi: 7, lo: 5 }
+    let b = Uuid { hi: 7, lo: -5 }
+    let c = Uuid { hi: 7, lo: 5 }
+    return pumice::uuid_cmp(a, b) == -1 && pumice::uuid_cmp(b, a) == 1 && pumice::uuid_cmp(a, c) == 0 &&
+        pumice::uuid_eq(a, c) && !pumice::uuid_eq(a, b) && !pumice::uuid_eq(a, Uuid { hi: 8, lo: 5 })
+}
+
+fn test_uuid_cmp_agrees_with_text_and_byte_order() -> bool {
+    var r = pumice::rng_from_seed(5003)
+    for i in 0..2000 {
+        var a = Uuid { hi: pumice::next_u64(&mut r), lo: pumice::next_u64(&mut r) }
+        var b = Uuid { hi: pumice::next_u64(&mut r), lo: pumice::next_u64(&mut r) }
+        if i % 3 == 0 {
+            b.hi = a.hi
+        }
+        var ta: bytes = seq_new()
+        var tb: bytes = seq_new()
+        pumice::uuid_format(a, &mut ta)
+        pumice::uuid_format(b, &mut tb)
+        var ba: bytes = seq_new()
+        var bb: bytes = seq_new()
+        pumice::uuid_append_bytes(a, &mut ba)
+        pumice::uuid_append_bytes(b, &mut bb)
+        let c = pumice::uuid_cmp(a, b)
+        var text_order = std::bytes_cmp(&ta, &tb)
+        var byte_order = std::bytes_cmp(&ba, &bb)
+        if text_order < 0 {
+            text_order = -1
+        } else if text_order > 0 {
+            text_order = 1
+        }
+        if byte_order < 0 {
+            byte_order = -1
+        } else if byte_order > 0 {
+            byte_order = 1
+        }
+        if c != text_order || c != byte_order {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_uuid_variant_by_top_nibble() -> bool {
+    // 0..7 NCS, 8..b RFC, c..d Microsoft, e..f future.
+    let want = "0000000011112233"
+    for n in 0..16 {
+        let nib: i64 = n as i64
+        let u = Uuid { hi: 0, lo: nib << 60 }
+        if variant_code(u) != ((want[n] as i32) - 48) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_uuid_version_reads_every_value() -> bool {
+    for v in 0..16 {
+        let ver: i64 = v as i64
+        let rest: i64 = -61441
+        let u = Uuid { hi: rest | (ver << 12), lo: 0 }
+        if pumice::uuid_version(u) != v {
+            return false
+        }
+    }
+    return true
+}
+
+fn has_timestamp(u: Uuid) -> bool {
+    match pumice::uuid_timestamp_ms(u) {
+        Some(ms) => { return true }
+        None => { return false }
+    }
+}
+
+fn test_uuid_timestamp_only_for_rfc_version_7() -> bool {
+    // Version nibble 7 with an NCS variant is not a UUIDv7.
+    let fake = Uuid { hi: 28672, lo: 0 }
+    return !has_timestamp(parse("919108f7-52d1-4320-9bac-f847db4148a8")) && !has_timestamp(pumice::uuid_nil()) &&
+        !has_timestamp(pumice::uuid_max()) && !has_timestamp(fake) &&
+        !has_timestamp(parse("1EC9414C-232A-6B00-B3C8-9F6BDECED846")) &&
+        has_timestamp(parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F"))
+}
+
+// ---------------------------------------------------------------------------
+// UUID generation
+// ---------------------------------------------------------------------------
+
+fn test_uuid_v4_from_rng_vector() -> bool {
+    // Outputs 0x15780b2e0c2ec716 and 0x6104d9866d113a7e with the version
+    // and variant bits set.
+    var r = pumice::rng_from_seed(42)
+    let u = pumice::uuid_v4_from_rng(&mut r)
+    return formats_as(u, "15780b2e-0c2e-4716-a104-d9866d113a7e")
+}
+
+fn test_uuid_v4_from_rng_fields_and_uniqueness() -> bool {
+    var r = pumice::rng_from_seed(6001)
+    var prev = pumice::uuid_nil()
+    for i in 0..5000 {
+        let u = pumice::uuid_v4_from_rng(&mut r)
+        if pumice::uuid_version(u) != 4 || variant_code(u) != 1 || pumice::uuid_eq(u, prev) {
+            return false
+        }
+        prev = u
+    }
+    return true
+}
+
+fn test_uuid_v4_from_rng_random_bits_all_vary() -> bool {
+    // Each of the 122 random bits is seen both set and clear.
+    var r = pumice::rng_from_seed(6002)
+    var or_hi: i64 = 0
+    var or_lo: i64 = 0
+    var and_hi: i64 = -1
+    var and_lo: i64 = -1
+    for i in 0..200 {
+        let u = pumice::uuid_v4_from_rng(&mut r)
+        or_hi = or_hi | u.hi
+        or_lo = or_lo | u.lo
+        and_hi = and_hi & u.hi
+        and_lo = and_lo & u.lo
+    }
+    // Only the version bits 0100 and the variant bits 10 are constant.
+    let all: i64 = -1
+    return or_hi == (all ^ 45056) && and_hi == 16384 && or_lo == (all ^ 4611686018427387904) && and_lo == min_i64()
+}
+
+fn test_uuid_v4_entropy_fields() -> bool {
+    match pumice::uuid_v4() {
+        Ok(a) => {
+            match pumice::uuid_v4() {
+                Ok(b) => {
+                    return pumice::uuid_version(a) == 4 && variant_code(a) == 1 && pumice::uuid_version(b) == 4 &&
+                        variant_code(b) == 1 && !pumice::uuid_eq(a, b) && !pumice::uuid_is_nil(a)
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_uuid_v7_from_parts_limits() -> bool {
+    let top: i64 = 281474976710655
+    match pumice::uuid_v7_from_parts(top, 4095, -1) {
+        Ok(u) => {
+            if !formats_as(u, "ffffffff-ffff-7fff-bfff-ffffffffffff") {
+                return false
+            }
+        }
+        Err(e) => { return false }
+    }
+    match pumice::uuid_v7_from_parts(0, 0, 0) {
+        Ok(u) => {
+            if !formats_as(u, "00000000-0000-7000-8000-000000000000") {
+                return false
+            }
+        }
+        Err(e) => { return false }
+    }
+    return uuid_err(pumice::uuid_v7_from_parts(-1, 0, 0)) == 6 && uuid_err(pumice::uuid_v7_from_parts(top + 1, 0, 0)) == 6 &&
+        uuid_err(pumice::uuid_v7_from_parts(0, -1, 0)) == 6 && uuid_err(pumice::uuid_v7_from_parts(0, 4096, 0)) == 6 &&
+        uuid_err(pumice::uuid_v7_from_parts(min_i64(), 0, 0)) == 6 && uuid_err(pumice::uuid_v7_from_parts(max_i64(), 0, 0)) == 6
+}
+
+fn test_uuid_v7_from_parts_ignores_high_rand_b_bits() -> bool {
+    match pumice::uuid_v7_from_parts(5, 1, -1) {
+        Ok(a) => {
+            match pumice::uuid_v7_from_parts(5, 1, 4611686018427387903) {
+                Ok(b) => { return pumice::uuid_eq(a, b) && variant_code(a) == 1 && pumice::uuid_version(a) == 7 }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_uuid_v7_from_rng_vector() -> bool {
+    var gen = pumice::uuid7_gen_new()
+    var r = pumice::rng_from_seed(42)
+    let a = v7r(&mut gen, &mut r, 1645557742000)
+    let b = v7r(&mut gen, &mut r, 1645557742000)
+    return formats_as(a, "017f22e2-79b0-7157-a104-d9866d113a7e") && formats_as(b, "017f22e2-79b0-7158-acb8-ad4703b360a1") &&
+        gen.last_ms == 1645557742000 && gen.counter == 344
+}
+
+fn test_uuid_v7_new_generator_state() -> bool {
+    let gen = pumice::uuid7_gen_new()
+    return gen.last_ms == -1 && gen.counter == 0
+}
+
+fn test_uuid_v7_first_of_a_millisecond_keeps_headroom() -> bool {
+    // A new millisecond starts the counter below 2048.
+    var gen = pumice::uuid7_gen_new()
+    var r = pumice::rng_from_seed(7001)
+    var high = false
+    for i in 0..2000 {
+        let ms: i64 = 1000 + (i as i64)
+        let u = v7r(&mut gen, &mut r, ms)
+        let counter = (u.hi & 4095) as i32
+        if counter > 2047 || gen.counter != counter || gen.last_ms != ms {
+            return false
+        }
+        match pumice::uuid_timestamp_ms(u) {
+            Some(t) => {
+                if t != ms {
+                    return false
+                }
+            }
+            None => { return false }
+        }
+        if counter > 1024 {
+            high = true
+        }
+    }
+    return high
+}
+
+fn test_uuid_v7_monotonic_within_one_millisecond() -> bool {
+    // 10000 in one millisecond: the 12-bit counter overflows at least once
+    // and the timestamp moves ahead; the order never breaks.
+    var gen = pumice::uuid7_gen_new()
+    var r = pumice::rng_from_seed(7002)
+    let ms: i64 = 1700000000000
+    var prev = v7r(&mut gen, &mut r, ms)
+    var prev_text: bytes = seq_new()
+    pumice::uuid_format(prev, &mut prev_text)
+    for i in 0..10000 {
+        let u = v7r(&mut gen, &mut r, ms)
+        var text: bytes = seq_new()
+        pumice::uuid_format(u, &mut text)
+        if pumice::uuid_cmp(prev, u) != -1 || std::bytes_cmp(&prev_text, &text) >= 0 {
+            return false
+        }
+        if pumice::uuid_version(u) != 7 || variant_code(u) != 1 {
+            return false
+        }
+        prev = u
+        prev_text = text
+    }
+    return gen.last_ms > ms && gen.last_ms < ms + 6
+}
+
+fn test_uuid_v7_counter_steps_by_one() -> bool {
+    var gen = pumice::uuid7_gen_new()
+    var r = pumice::rng_from_seed(7003)
+    let a = v7r(&mut gen, &mut r, 42)
+    let b = v7r(&mut gen, &mut r, 42)
+    let c = v7r(&mut gen, &mut r, 42)
+    // rand_b is fresh each time.
+    return (b.hi & 4095) == (a.hi & 4095) + 1 && (c.hi & 4095) == (a.hi & 4095) + 2 && a.lo != b.lo && b.lo != c.lo
+}
+
+fn test_uuid_v7_clock_stepping_back_stays_monotonic() -> bool {
+    var gen = pumice::uuid7_gen_new()
+    var r = pumice::rng_from_seed(7004)
+    let a = v7r(&mut gen, &mut r, 5000)
+    let b = v7r(&mut gen, &mut r, 4000)
+    let c = v7r(&mut gen, &mut r, 0)
+    let d = v7r(&mut gen, &mut r, 5001)
+    match pumice::uuid_timestamp_ms(c) {
+        Some(t) => {
+            if t != 5000 {
+                return false
+            }
+        }
+        None => { return false }
+    }
+    return pumice::uuid_cmp(a, b) == -1 && pumice::uuid_cmp(b, c) == -1 && pumice::uuid_cmp(c, d) == -1 &&
+        gen.last_ms == 5001
+}
+
+fn test_uuid_v7_counter_overflow_borrows_next_millisecond() -> bool {
+    var gen = Uuid7Gen { last_ms: 100, counter: 4094 }
+    var r = pumice::rng_from_seed(7005)
+    let a = v7r(&mut gen, &mut r, 100)
+    if (a.hi & 4095) != 4095 || gen.last_ms != 100 {
+        return false
+    }
+    let b = v7r(&mut gen, &mut r, 100)
+    // The clock then catches up with the borrowed millisecond.
+    let c = v7r(&mut gen, &mut r, 101)
+    return gen.last_ms == 101 && (b.hi & 4095) < 2048 && pumice::uuid_cmp(a, b) == -1 && pumice::uuid_cmp(b, c) == -1 &&
+        (c.hi & 4095) == (b.hi & 4095) + 1
+}
+
+fn test_uuid_v7_invalid_timestamps_leave_generator_alone() -> bool {
+    var gen = pumice::uuid7_gen_new()
+    var r = pumice::rng_from_seed(7006)
+    let first = v7r(&mut gen, &mut r, 77)
+    let saved_counter = gen.counter
+    let before = r
+    let top: i64 = 281474976710655
+    return uuid_err(pumice::uuid_v7_from_rng(&mut gen, &mut r, -1)) == 6 &&
+        uuid_err(pumice::uuid_v7_from_rng(&mut gen, &mut r, top + 1)) == 6 &&
+        uuid_err(pumice::uuid_v7_from_rng(&mut gen, &mut r, min_i64())) == 6 &&
+        uuid_err(pumice::uuid_v7(&mut gen, -1)) == 6 && uuid_err(pumice::uuid_v7(&mut gen, top + 1)) == 6 &&
+        gen.last_ms == 77 && gen.counter == saved_counter && same_state(r, before) &&
+        uuid_err(pumice::uuid_v7_from_rng(&mut gen, &mut r, top)) == 0
+}
+
+fn test_uuid_v7_end_of_time_is_an_error_not_a_wrap() -> bool {
+    let top: i64 = 281474976710655
+    var gen = Uuid7Gen { last_ms: top, counter: 4094 }
+    var r = pumice::rng_from_seed(7007)
+    let last = v7r(&mut gen, &mut r, top)
+    if !formats_as(Uuid { hi: last.hi, lo: min_i64() }, "ffffffff-ffff-7fff-8000-000000000000") {
+        return false
+    }
+    return uuid_err(pumice::uuid_v7_from_rng(&mut gen, &mut r, top)) == 6 && uuid_err(pumice::uuid_v7(&mut gen, top)) == 6 &&
+        gen.last_ms == top && gen.counter == 4095
+}
+
+fn test_uuid_v7_hand_made_generator_out_of_range() -> bool {
+    var r = pumice::rng_from_seed(7008)
+    var late = Uuid7Gen { last_ms: max_i64(), counter: 5 }
+    var odd = Uuid7Gen { last_ms: 10, counter: -9 }
+    var wrap = Uuid7Gen { last_ms: 10, counter: 2147483647 }
+    return uuid_err(pumice::uuid_v7_from_rng(&mut late, &mut r, 5)) == 6 && late.counter == 5 &&
+        uuid_err(pumice::uuid_v7_from_rng(&mut odd, &mut r, 5)) == 6 && odd.counter == -9 &&
+        uuid_err(pumice::uuid_v7_from_rng(&mut wrap, &mut r, 5)) == 6 && wrap.counter == 2147483647 &&
+        uuid_err(pumice::uuid_v7_from_rng(&mut odd, &mut r, 11)) == 0 && odd.last_ms == 11
+}
+
+fn test_uuid_v7_entropy_fields_and_order() -> bool {
+    var gen = pumice::uuid7_gen_new()
+    let ms: i64 = 1645557742000
+    var prev = pumice::uuid_nil()
+    var lows_differ = false
+    for i in 0..300 {
+        match pumice::uuid_v7(&mut gen, ms) {
+            Ok(u) => {
+                if pumice::uuid_version(u) != 7 || variant_code(u) != 1 || pumice::uuid_cmp(prev, u) != -1 {
+                    return false
+                }
+                if i > 0 && u.lo != prev.lo {
+                    lows_differ = true
+                }
+                prev = u
+            }
+            Err(e) => { return false }
+        }
+    }
+    match pumice::uuid_timestamp_ms(prev) {
+        Some(t) => { return lows_differ && t == ms }
+        None => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+fn test_token_hex_length_and_alphabet() -> bool {
+    match pumice::token_hex(16) {
+        Ok(s) => {
+            let b = to_bytes(s)
+            return len(b) == 32 && is_lower_hex(&b)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_token_hex_zero_is_empty() -> bool {
+    match pumice::token_hex(0) {
+        Ok(s) => { return len(s) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_token_hex_invalid_lengths() -> bool {
+    return str_err(pumice::token_hex(-1)) == 2 && str_err(pumice::token_hex(-2147483647)) == 2 &&
+        str_err(pumice::token_hex(1073741824)) == 2 && str_err(pumice::token_hex(2147483647)) == 2
+}
+
+fn test_token_hex_tokens_differ() -> bool {
+    match pumice::token_hex(16) {
+        Ok(a) => {
+            match pumice::token_hex(16) {
+                Ok(b) => {
+                    let ab = to_bytes(a)
+                    let bb = to_bytes(b)
+                    return !std::bytes_eq(&ab, &bb)
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_token_hex_longer_than_one_entropy_request() -> bool {
+    // 70000 bytes is more than crypto::max_random_bytes() (65536).
+    match pumice::token_hex(70000) {
+        Ok(s) => {
+            let b = to_bytes(s)
+            if len(b) != 140000 || !is_lower_hex(&b) {
+                return false
+            }
+            // All sixteen digits occur, in the second request's part too.
+            var seen = 0
+            for i in 135000..140000 {
+                var v = (b[i] as i32) - 48
+                if v > 9 {
+                    v = v - 39
+                }
+                seen = seen | (1 << v)
+            }
+            return seen == 65535
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_token_base62_length_and_alphabet() -> bool {
+    match pumice::token_base62(40) {
+        Ok(s) => {
+            let b = to_bytes(s)
+            return len(b) == 40 && is_base62(&b)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_token_base62_zero_and_negative() -> bool {
+    match pumice::token_base62(0) {
+        Ok(s) => {
+            if len(s) != 0 {
+                return false
+            }
+        }
+        Err(e) => { return false }
+    }
+    return str_err(pumice::token_base62(-1)) == 2 && str_err(pumice::token_base62(1)) == 0
+}
+
+fn test_token_base62_uses_the_whole_alphabet() -> bool {
+    // 20000 characters: each of the 62 is expected 323 times; a correct
+    // sampler leaves none below 150 with probability under 2^-100.
+    match pumice::token_base62(20000) {
+        Ok(s) => {
+            let b = to_bytes(s)
+            var counts = zeros(128)
+            for c in &b {
+                counts[*c] = counts[*c] + 1
+            }
+            var used = 0
+            for c in counts {
+                if c > 0 {
+                    if c < 150 || c > 550 {
+                        return false
+                    }
+                    used = used + 1
+                }
+            }
+            return len(b) == 20000 && used == 62 && is_base62(&b)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_stays_in_alphabet() -> bool {
+    let alphabet = std::bytes_from_str("ACGT")
+    match pumice::random_id(500, &alphabet) {
+        Ok(id) => {
+            if len(id) != 500 {
+                return false
+            }
+            for c in &id {
+                if *c != 'A' && *c != 'C' && *c != 'G' && *c != 'T' {
+                    return false
+                }
+            }
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_no_bias_for_three_symbols() -> bool {
+    // A 3-symbol alphabet with `byte % 3` would favour the first symbol;
+    // 90000 draws are expected 30000 each (deviation 141). The window is
+    // 20 deviations wide on each side.
+    let alphabet = std::bytes_from_str("xyz")
+    match pumice::random_id(90000, &alphabet) {
+        Ok(id) => {
+            var counts = zeros(3)
+            for c in &id {
+                let k = (*c as i32) - 120
+                if k < 0 || k > 2 {
+                    return false
+                }
+                counts[k] = counts[k] + 1
+            }
+            return len(id) == 90000 && counts[0] > 27000 && counts[0] < 33000 && counts[1] > 27000 &&
+                counts[1] < 33000 && counts[2] > 27000 && counts[2] < 33000
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_single_symbol_alphabet() -> bool {
+    let alphabet = std::bytes_from_str("q")
+    match pumice::random_id(9, &alphabet) {
+        Ok(id) => { return std::bytes_eq_str(&id, "qqqqqqqqq") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_all_256_byte_values() -> bool {
+    var alphabet: bytes = seq_new()
+    for i in 0..256 {
+        push(alphabet, (255 - i) as u8)
+    }
+    match pumice::random_id(4000, &alphabet) {
+        Ok(id) => {
+            var high = false
+            for c in &id {
+                if *c > 127 {
+                    high = true
+                }
+            }
+            return len(id) == 4000 && high
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_zero_length() -> bool {
+    let alphabet = std::bytes_from_str("ab")
+    match pumice::random_id(0, &alphabet) {
+        Ok(id) => { return len(id) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_invalid_arguments() -> bool {
+    let ok = std::bytes_from_str("abc")
+    let empty: bytes = seq_new()
+    let twice = std::bytes_from_str("abca")
+    var long: bytes = seq_new()
+    for i in 0..257 {
+        push(long, (i % 256) as u8)
+    }
+    return bytes_err(pumice::random_id(-1, &ok)) == 2 && bytes_err(pumice::random_id(5, &empty)) == 5 &&
+        bytes_err(pumice::random_id(5, &twice)) == 5 && bytes_err(pumice::random_id(5, &long)) == 5 &&
+        bytes_err(pumice::random_id(0, &empty)) == 5 && bytes_err(pumice::random_id(-1, &empty)) == 2 &&
+        bytes_err(pumice::random_id(5, &ok)) == 0
+}
+
+fn test_random_id_from_rng_vectors() -> bool {
+    let b62 = std::bytes_from_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+    let abc = std::bytes_from_str("abc")
+    var r = pumice::rng_from_seed(42)
+    var q = pumice::rng_from_seed(42)
+    match pumice::random_id_from_rng(&mut r, 12, &b62) {
+        Ok(id) => {
+            if !std::bytes_eq_str(&id, "5NgvzliqlagI") {
+                return false
+            }
+        }
+        Err(e) => { return false }
+    }
+    match pumice::random_id_from_rng(&mut q, 20, &abc) {
+        Ok(id) => { return std::bytes_eq_str(&id, "abcccccccbcacaccbccc") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_from_rng_uniform_over_62() -> bool {
+    let b62 = std::bytes_from_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+    var r = pumice::rng_from_seed(8001)
+    match pumice::random_id_from_rng(&mut r, 124000, &b62) {
+        Ok(id) => {
+            var counts = zeros(128)
+            for c in &id {
+                counts[*c] = counts[*c] + 1
+            }
+            var seen: [i64] = seq_new()
+            for c in counts {
+                if c > 0 {
+                    push(seen, c)
+                }
+            }
+            // 61 degrees of freedom.
+            return len(seen) == 62 && under(chi2(&seen), 140.0)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_random_id_from_rng_invalid_arguments() -> bool {
+    var r = pumice::rng_from_seed(1)
+    let before = r
+    let ok = std::bytes_from_str("abc")
+    let empty: bytes = seq_new()
+    let twice = std::bytes_from_str("zz")
+    return bytes_err(pumice::random_id_from_rng(&mut r, -1, &ok)) == 2 &&
+        bytes_err(pumice::random_id_from_rng(&mut r, 4, &empty)) == 5 &&
+        bytes_err(pumice::random_id_from_rng(&mut r, 4, &twice)) == 5 && same_state(r, before) &&
+        bytes_err(pumice::random_id_from_rng(&mut r, 0, &ok)) == 0
+}

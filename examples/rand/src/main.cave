@@ -1,0 +1,348 @@
+// rand: random numbers, shuffles and identifiers from the command line.
+//
+//     rand int LO HI [COUNT]     integers in LO..HI, both ends included
+//     rand float [COUNT]         numbers in [0, 1)
+//     rand normal MEAN SD [COUNT]
+//     rand shuffle ITEM...       the items in a random order, one per line
+//     rand pick K ITEM...        K of the items, without repeats
+//     rand uuid [COUNT]          version 4 UUIDs
+//     rand uuid7 UNIX_MS [COUNT] version 7 UUIDs for that millisecond
+//     rand token BYTES           a hex token of BYTES random bytes
+//     rand id LENGTH             a token of LENGTH letters and digits
+//
+// `--seed N` makes int, float, normal, shuffle and pick repeat the same
+// results; without it they are seeded from the operating system. Write it
+// before the command (`rand --seed 7 shuffle a b c`); int, float and normal
+// also accept it after their arguments (`rand int 1 6 --seed 7`). The uuid,
+// uuid7, token and id commands always read the operating system's entropy
+// source, and are the only ones fit for secrets.
+//
+// Exit status: 0 on success, 1 when a value is out of range or the entropy
+// source fails, 2 for a usage error.
+
+use std::Option
+use std::Result
+use pumice::Rng
+use pumice::RandError
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: rand [--seed N] int LO HI [COUNT] | float [COUNT] | normal MEAN SD [COUNT] |\n            shuffle ITEM... | pick K ITEM... | uuid [COUNT] | uuid7 UNIX_MS [COUNT] |\n            token BYTES | id LENGTH\n")
+    return 2
+}
+
+fn fail(e: RandError) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "rand: ")
+    match e {
+        EmptyRange => { std::append_str(&mut msg, "the range is empty (LO is above HI)") }
+        InvalidLength => { std::append_str(&mut msg, "the length must not be negative") }
+        InvalidWeights => { std::append_str(&mut msg, "invalid weights") }
+        InvalidParameter => { std::append_str(&mut msg, "the standard deviation must be zero or more") }
+        InvalidAlphabet => { std::append_str(&mut msg, "invalid alphabet") }
+        InvalidTimestamp => { std::append_str(&mut msg, "UNIX_MS must be between 0 and 281474976710655") }
+        Entropy(code) => {
+            std::append_str(&mut msg, "the system entropy source failed, error ")
+            std::append_i64_decimal(&mut msg, code as i64)
+        }
+    }
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 1
+}
+
+// The integer in words[at], or `fallback` when there is no such word.
+// None when the word is not an integer.
+fn int_at(words: &[bytes], at: i32, fallback: i64) -> Option<i64> {
+    if at >= len(words) {
+        return Option::Some(fallback)
+    }
+    return std::parse_i64_decimal(&words[at])
+}
+
+// A count of lines to print: 1 to 1000000.
+fn count_at(words: &[bytes], at: i32) -> Option<i32> {
+    let n = int_at(words, at, 1)?
+    if n < 1 || n > 1000000 {
+        return Option::None
+    }
+    return Option::Some(n as i32)
+}
+
+fn run_int(rng: &mut Rng, words: &[bytes], out: &mut bytes) -> i32 {
+    if len(words) < 3 || len(words) > 4 {
+        return usage()
+    }
+    match std::parse_i64_decimal(&words[1]) {
+        Some(lo) => {
+            match std::parse_i64_decimal(&words[2]) {
+                Some(hi) => {
+                    match count_at(words, 3) {
+                        Some(count) => {
+                            for i in 0..count {
+                                match pumice::range(rng, lo, hi) {
+                                    Ok(v) => {
+                                        std::append_i64_decimal(out, v)
+                                        push(out, '\n')
+                                    }
+                                    Err(e) => { return fail(e) }
+                                }
+                            }
+                            return 0
+                        }
+                        None => { return usage() }
+                    }
+                }
+                None => { return usage() }
+            }
+        }
+        None => { return usage() }
+    }
+}
+
+fn run_float(rng: &mut Rng, words: &[bytes], out: &mut bytes) -> i32 {
+    if len(words) > 2 {
+        return usage()
+    }
+    match count_at(words, 1) {
+        Some(count) => {
+            for i in 0..count {
+                std::append_f64(out, pumice::next_f64(rng))
+                push(out, '\n')
+            }
+            return 0
+        }
+        None => { return usage() }
+    }
+}
+
+fn run_normal(rng: &mut Rng, words: &[bytes], out: &mut bytes) -> i32 {
+    if len(words) < 3 || len(words) > 4 {
+        return usage()
+    }
+    match std::parse_f64(&words[1]) {
+        Some(mean) => {
+            match std::parse_f64(&words[2]) {
+                Some(sd) => {
+                    match count_at(words, 3) {
+                        Some(count) => {
+                            for i in 0..count {
+                                match pumice::normal(rng, mean, sd) {
+                                    Ok(x) => {
+                                        std::append_f64_fixed(out, x, 6)
+                                        push(out, '\n')
+                                    }
+                                    Err(e) => { return fail(e) }
+                                }
+                            }
+                            return 0
+                        }
+                        None => { return usage() }
+                    }
+                }
+                None => { return usage() }
+            }
+        }
+        None => { return usage() }
+    }
+}
+
+fn run_shuffle(rng: &mut Rng, words: &[bytes], out: &mut bytes) -> i32 {
+    // Shuffle the positions, not the arguments: `words` is only borrowed.
+    var order = std::index_order(len(words) - 1)
+    pumice::shuffle(rng, &mut order)
+    for i in order {
+        std::append_bytes(out, &words[1 + i])
+        push(out, '\n')
+    }
+    return 0
+}
+
+fn run_pick(rng: &mut Rng, words: &[bytes], out: &mut bytes) -> i32 {
+    if len(words) < 3 {
+        return usage()
+    }
+    match std::parse_nonnegative_i64(&words[1]) {
+        Some(k) => {
+            if k > (len(words) - 2) as i64 {
+                let w = fs::write_str(2, "rand: cannot pick more items than were given\n")
+                return 1
+            }
+            let chosen = pumice::sample_indices(rng, len(words) - 2, k as i32)
+            for i in chosen {
+                std::append_bytes(out, &words[2 + i])
+                push(out, '\n')
+            }
+            return 0
+        }
+        None => { return usage() }
+    }
+}
+
+fn run_uuid(words: &[bytes], out: &mut bytes) -> i32 {
+    if len(words) > 2 {
+        return usage()
+    }
+    match count_at(words, 1) {
+        Some(count) => {
+            for i in 0..count {
+                match pumice::uuid_v4() {
+                    Ok(u) => {
+                        pumice::uuid_format(u, out)
+                        push(out, '\n')
+                    }
+                    Err(e) => { return fail(e) }
+                }
+            }
+            return 0
+        }
+        None => { return usage() }
+    }
+}
+
+fn run_uuid7(words: &[bytes], out: &mut bytes) -> i32 {
+    if len(words) < 2 || len(words) > 3 {
+        return usage()
+    }
+    match std::parse_i64_decimal(&words[1]) {
+        Some(ms) => {
+            match count_at(words, 2) {
+                Some(count) => {
+                    // One generator for the whole run keeps the output sorted.
+                    var gen = pumice::uuid7_gen_new()
+                    for i in 0..count {
+                        match pumice::uuid_v7(&mut gen, ms) {
+                            Ok(u) => {
+                                pumice::uuid_format(u, out)
+                                push(out, '\n')
+                            }
+                            Err(e) => { return fail(e) }
+                        }
+                    }
+                    return 0
+                }
+                None => { return usage() }
+            }
+        }
+        None => { return usage() }
+    }
+}
+
+fn run_token(words: &[bytes], base62: bool, out: &mut bytes) -> i32 {
+    if len(words) != 2 {
+        return usage()
+    }
+    match std::parse_i64_decimal(&words[1]) {
+        Some(n) => {
+            if n > 1000000 {
+                let w = fs::write_str(2, "rand: at most 1000000\n")
+                return 1
+            }
+            var size = -1
+            if n >= 0 {
+                size = n as i32
+            }
+            if base62 {
+                match pumice::token_base62(size) {
+                    Ok(s) => { std::append_str(out, &s) }
+                    Err(e) => { return fail(e) }
+                }
+            } else {
+                match pumice::token_hex(size) {
+                    Ok(s) => { std::append_str(out, &s) }
+                    Err(e) => { return fail(e) }
+                }
+            }
+            push(out, '\n')
+            return 0
+        }
+        None => { return usage() }
+    }
+}
+
+fn run(rng: &mut Rng, words: &[bytes], out: &mut bytes) -> i32 {
+    let cmd = &words[0]
+    if std::bytes_eq_str(cmd, "int") {
+        return run_int(rng, words, out)
+    }
+    if std::bytes_eq_str(cmd, "float") {
+        return run_float(rng, words, out)
+    }
+    if std::bytes_eq_str(cmd, "normal") {
+        return run_normal(rng, words, out)
+    }
+    if std::bytes_eq_str(cmd, "shuffle") {
+        return run_shuffle(rng, words, out)
+    }
+    if std::bytes_eq_str(cmd, "pick") {
+        return run_pick(rng, words, out)
+    }
+    if std::bytes_eq_str(cmd, "uuid") {
+        return run_uuid(words, out)
+    }
+    if std::bytes_eq_str(cmd, "uuid7") {
+        return run_uuid7(words, out)
+    }
+    if std::bytes_eq_str(cmd, "token") {
+        return run_token(words, false, out)
+    }
+    if std::bytes_eq_str(cmd, "id") {
+        return run_token(words, true, out)
+    }
+    return usage()
+}
+
+// Whether `--seed` may appear at word `at`: before the command always, and
+// after it for the commands whose arguments are all numbers. The items of
+// shuffle and pick are never read as options.
+fn seed_allowed(words: &[bytes]) -> bool {
+    if len(words) == 0 {
+        return true
+    }
+    let cmd = &words[0]
+    return std::bytes_eq_str(cmd, "int") || std::bytes_eq_str(cmd, "float") || std::bytes_eq_str(cmd, "normal")
+}
+
+fn main() -> i32 {
+    // Split the arguments into `--seed N` and the command's words.
+    var words: [bytes] = seq_new()
+    var seeded = false
+    var seed: i64 = 0
+    var i = 1
+    while i < args::count() {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        if std::bytes_eq_str(&arg, "--seed") && seed_allowed(&words) {
+            var value: bytes = seq_new()
+            if !args::get(i + 1, &mut value) {
+                return usage()
+            }
+            match std::parse_i64_decimal(&value) {
+                Some(n) => {
+                    seed = n
+                    seeded = true
+                }
+                None => { return usage() }
+            }
+            i = i + 2
+            continue
+        }
+        push(words, arg)
+        i = i + 1
+    }
+    if len(words) == 0 {
+        return usage()
+    }
+    var rng = pumice::rng_from_seed(seed)
+    if !seeded {
+        match pumice::rng_from_entropy() {
+            Ok(r) => { rng = r }
+            Err(e) => { return fail(e) }
+        }
+    }
+    var out: bytes = seq_new()
+    let status = run(&mut rng, &words, &mut out)
+    if status == 0 && !fs::write_all(1, &out) {
+        return 1
+    }
+    return status
+}
